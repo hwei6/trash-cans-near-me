@@ -894,6 +894,11 @@ export function shouldShowGeoLink(nav = (typeof navigator !== 'undefined' ? navi
   return /android|iphone|ipad|ipod|mobile/i.test(String(nav.userAgent || ''));
 }
 
+export function buildWalkingDirectionsUrl(lat, lng) {
+  const destination = `${encodeURIComponent(String(lat))},${encodeURIComponent(String(lng))}`;
+  return `https://www.google.com/maps/dir/?api=1&destination=${destination}&travelmode=walking`;
+}
+
 let labelCanvas = null;
 
 function renderClusterLabelImage(label) {
@@ -1509,7 +1514,9 @@ function initApp() {
         setStatus('Offline: showing cached bins.', { clearAfterMs: 3200 });
         return;
       } else {
-        console.warn('Cell fetch failed', err);
+        if (err?.status !== 429 && err?.name !== 'AbortError') {
+          console.warn('Cell fetch failed', err);
+        }
         CONSECUTIVE_FAILURES += 1;
         const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : 0;
         const computedDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** (CONSECUTIVE_FAILURES - 1)));
@@ -1762,7 +1769,7 @@ out body;`;
       distEl.className = 'nearest-distance';
       distEl.textContent = formatDistance(distanceMeters, UNIT_SYSTEM);
       const dirLink = document.createElement('a');
-      dirLink.href = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
+      dirLink.href = buildWalkingDirectionsUrl(lat, lng);
       dirLink.target = '_blank';
       dirLink.rel = 'noopener noreferrer';
       dirLink.textContent = 'Directions';
@@ -1868,7 +1875,7 @@ out body;`;
       .map((row) => `<li class="detail-item"><span class="label">${escapeHtml(row.label)}</span><span class="value">${escapeHtml(row.value)}</span></li>`)
       .join('');
     const detailSection = detailItems ? `<ul class="detail-list">${detailItems}</ul>` : '';
-    const osmDirUrl = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
+    const directionsUrl = buildWalkingDirectionsUrl(lat, lng);
     const secondaryAction = SHOW_GEO_LINKS
       ? `<a href="${escapeHtml(`geo:${lat},${lng}`)}">Open in maps app</a>`
       : `<button type="button" class="inline-link-btn popup-copy-coords" data-lat="${escapeHtml(lat)}" data-lng="${escapeHtml(lng)}">Copy coords</button>`;
@@ -1879,7 +1886,7 @@ out body;`;
         ${distText}
         ${detailSection}
         <div class="popup-actions">
-          <a href="${escapeHtml(osmDirUrl)}" target="_blank" rel="noopener noreferrer">Directions (OSM)</a>
+          <a href="${escapeHtml(directionsUrl)}" target="_blank" rel="noopener noreferrer">Directions (Google Maps)</a>
           ${secondaryAction}
         </div>
         <div class="muted"><a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer">Report or edit on OpenStreetMap</a></div>

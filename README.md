@@ -23,7 +23,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 
 1. Load the site in your browser.
 2. Search for a city or address, tap **Current location**, or zoom in (`>= 11`) to trigger live bin fetching.
-3. Toggle the category chips (with visible viewport counts) or open **Nearest bins** to jump to the closest matching bins with directions links.
+3. Toggle the category chips (with visible viewport counts) or open **Nearest bins** to jump to the closest matching bins with Google Maps walking directions links.
 4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and map tiles.
 
 ### Keyboard Shortcuts (Desktop)
@@ -39,7 +39,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
 - **Dynamic data fetch**: At zoom level `>= 11`, the app queries the Overpass API for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, cancellation on new searches or far pans, and exponential backoff on rate limits or server errors).
 - **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
-- **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit.
+- **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
 - **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
 - **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.

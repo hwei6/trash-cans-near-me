@@ -22,7 +22,8 @@ import {
   countByCategoryInBounds,
   filterAndSortNearest,
   isExpectedNetworkNoise,
-  shouldShowGeoLink
+  shouldShowGeoLink,
+  buildWalkingDirectionsUrl
 } from '../main.js';
 
 test('classification, deduplication, and escaping', () => {
@@ -198,4 +199,13 @@ test('viewport counts, nearest sorting, offline noise, and geo link detection', 
   assert.equal(shouldShowGeoLink({ userAgentData: { mobile: false } }, null), false);
   assert.equal(shouldShowGeoLink({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', maxTouchPoints: 0 }, { matchMedia: () => ({ matches: false }) }), false);
   assert.equal(shouldShowGeoLink({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)', maxTouchPoints: 5 }, { matchMedia: () => ({ matches: true }) }), true);
+
+  assert.equal(
+    buildWalkingDirectionsUrl(42.362, -71.059),
+    'https://www.google.com/maps/dir/?api=1&destination=42.362,-71.059&travelmode=walking'
+  );
+  assert.equal(
+    buildWalkingDirectionsUrl('42.36&x=1', '-71.05'),
+    'https://www.google.com/maps/dir/?api=1&destination=42.36%26x%3D1,-71.05&travelmode=walking'
+  );
 });
