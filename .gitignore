@@ -17,3 +17,6 @@ build/
 icons/_trimmed_master.png
 icons/_square_master.png
 icons/mlb_trash_icon_orig.png
+
+# Local TLS certificates
+*.pem
