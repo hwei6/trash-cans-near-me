@@ -874,6 +874,26 @@ function prefersReducedMotion() {
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+export function isExpectedNetworkNoise(err, isOnline = true) {
+  if (!err) return !isOnline;
+  const name = String(err.name || '');
+  const msg = String(err.message || '').toLowerCase();
+  if (name === 'AbortError' || msg.includes('aborted')) return true;
+  if (!isOnline) return true;
+  if (err.status === 503 && msg.includes('offline')) return true;
+  return false;
+}
+
+export function shouldShowGeoLink(nav = (typeof navigator !== 'undefined' ? navigator : null), win = (typeof window !== 'undefined' ? window : null)) {
+  if (!nav) return false;
+  if (nav.userAgentData && nav.userAgentData.mobile === true) return true;
+  const hasCoarsePointer = Boolean(
+    win && typeof win.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches
+  );
+  if (hasCoarsePointer && Number(nav.maxTouchPoints || 0) > 0) return true;
+  return /android|iphone|ipad|ipod|mobile/i.test(String(nav.userAgent || ''));
+}
+
 let labelCanvas = null;
 
 function renderClusterLabelImage(label) {
@@ -885,17 +905,15 @@ function renderClusterLabelImage(label) {
   if (!labelCanvas) {
     labelCanvas = document.createElement('canvas');
   }
-  const measureCtx = labelCanvas.getContext('2d');
-  if (!measureCtx) return null;
-  measureCtx.font = font;
-  const logicalWidth = Math.max(24, Math.ceil(measureCtx.measureText(text).width) + 8);
+  const ctx = labelCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.font = font;
+  const logicalWidth = Math.max(24, Math.ceil(ctx.measureText(text).width) + 8);
   const logicalHeight = 20;
   const targetW = logicalWidth * scale;
   const targetH = logicalHeight * scale;
   if (labelCanvas.width !== targetW) labelCanvas.width = targetW;
   if (labelCanvas.height !== targetH) labelCanvas.height = targetH;
-  const ctx = labelCanvas.getContext('2d');
-  if (!ctx) return null;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, targetW, targetH);
   ctx.scale(scale, scale);
@@ -957,6 +975,8 @@ function initApp() {
 
   let activePopup = null;
   let activePopupFeature = null;
+  let updatingPopup = false;
+  const SHOW_GEO_LINKS = shouldShowGeoLink();
 
   const COMPLETED_CELLS = new Map();
   const REQUESTED_CELLS = new Set();
@@ -1092,7 +1112,9 @@ function initApp() {
   });
 
   map.on('error', (e) => {
-    console.warn('Map error', e?.error || e);
+    const err = e?.error || e;
+    if (isExpectedNetworkNoise(err, navigator.onLine !== false)) return;
+    console.warn('Map error', err);
     if (Date.now() - lastErrorStatusTs > 10000) {
       lastErrorStatusTs = Date.now();
       setStatus('Some map tiles or labels could not load.', { clearAfterMs: 4000 });
@@ -1128,9 +1150,7 @@ function initApp() {
       scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
       map.addControl(scaleControl, 'top-left');
     }
-    if (activePopup && activePopup.isOpen && activePopup.isOpen() && activePopupFeature) {
-      openBinPopup(activePopupFeature);
-    }
+    refreshOpenPopup();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
       renderNearestPanel();
     }
@@ -1485,6 +1505,9 @@ function initApp() {
       REQUESTED_CELLS.delete(cell.id);
       if (err?.name === 'AbortError' && !err.timedOut) {
         // Intentional cancellation on new search or far pan; proceed with queued cells.
+      } else if (navigator.onLine === false) {
+        setStatus('Offline: showing cached bins.', { clearAfterMs: 3200 });
+        return;
       } else {
         console.warn('Cell fetch failed', err);
         CONSECUTIVE_FAILURES += 1;
@@ -1743,12 +1766,21 @@ out body;`;
       dirLink.target = '_blank';
       dirLink.rel = 'noopener noreferrer';
       dirLink.textContent = 'Directions';
-      const geoLink = document.createElement('a');
-      geoLink.href = `geo:${lat},${lng}`;
-      geoLink.textContent = 'Maps';
       actions.appendChild(distEl);
       actions.appendChild(dirLink);
-      actions.appendChild(geoLink);
+      if (SHOW_GEO_LINKS) {
+        const geoLink = document.createElement('a');
+        geoLink.href = `geo:${lat},${lng}`;
+        geoLink.textContent = 'Maps';
+        actions.appendChild(geoLink);
+      } else {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'inline-link-btn';
+        copyBtn.textContent = 'Copy coords';
+        copyBtn.addEventListener('click', () => copyCoordinates(lat, lng));
+        actions.appendChild(copyBtn);
+      }
 
       li.appendChild(dot);
       li.appendChild(info);
@@ -1756,6 +1788,20 @@ out body;`;
       list.appendChild(li);
     }
     NEAREST_CONTENT.appendChild(list);
+  }
+
+  async function copyCoordinates(lat, lng) {
+    const text = `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        setStatus(`Copied coordinates: ${text}`, { clearAfterMs: 2600 });
+        return;
+      }
+    } catch {
+      // Fall through to status message.
+    }
+    setStatus(`Coordinates: ${text}`, { clearAfterMs: 4200 });
   }
 
   function setNearestOpen(open, { returnFocus = false } = {}) {
@@ -1807,20 +1853,13 @@ out body;`;
     }
   }
 
-  function openBinPopup(feature) {
-    if (!feature || !feature.geometry || !Array.isArray(feature.geometry.coordinates)) return;
-    if (!activePopup) {
-      activePopup = new maplibregl.Popup({ closeButton: true, closeOnClick: true });
-      activePopup.on('close', () => {
-        activePopupFeature = null;
-      });
-    }
+  function buildBinPopupHtml(feature) {
     const p = feature.properties || {};
     const cls = p.__class || 'other';
     const meta = CATEGORY_META[cls] || CATEGORY_META.other;
     const src = p.source || 'Unknown';
     const name = p.name || meta.label || 'Public receptacle';
-    const coord = feature.geometry.coordinates.slice();
+    const coord = feature.geometry.coordinates;
     const [lng, lat] = coord;
     const distText = LAST_USER_LOCATION
       ? `<div class="popup-distance">${escapeHtml(formatDistance(haversineMeters([LAST_USER_LOCATION.lng, LAST_USER_LOCATION.lat], coord), UNIT_SYSTEM))} away</div>`
@@ -1830,8 +1869,10 @@ out body;`;
       .join('');
     const detailSection = detailItems ? `<ul class="detail-list">${detailItems}</ul>` : '';
     const osmDirUrl = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
-    const geoUrl = `geo:${lat},${lng}`;
-    const html = `
+    const secondaryAction = SHOW_GEO_LINKS
+      ? `<a href="${escapeHtml(`geo:${lat},${lng}`)}">Open in maps app</a>`
+      : `<button type="button" class="inline-link-btn popup-copy-coords" data-lat="${escapeHtml(lat)}" data-lng="${escapeHtml(lng)}">Copy coords</button>`;
+    return `
       <div class="popup">
         <h3>${escapeHtml(name)}</h3>
         <div class="muted">${escapeHtml(meta.label)} &middot; Source: ${escapeHtml(src)}</div>
@@ -1839,12 +1880,61 @@ out body;`;
         ${detailSection}
         <div class="popup-actions">
           <a href="${escapeHtml(osmDirUrl)}" target="_blank" rel="noopener noreferrer">Directions (OSM)</a>
-          <a href="${escapeHtml(geoUrl)}">Open in maps app</a>
+          ${secondaryAction}
         </div>
         <div class="muted"><a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer">Report or edit on OpenStreetMap</a></div>
       </div>`;
-    activePopupFeature = feature;
-    activePopup.setLngLat(coord).setHTML(html).addTo(map);
+  }
+
+  function wirePopupActions() {
+    const el = activePopup && typeof activePopup.getElement === 'function' ? activePopup.getElement() : null;
+    if (!el) return;
+    const copyBtn = el.querySelector('.popup-copy-coords');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        copyCoordinates(copyBtn.dataset.lat, copyBtn.dataset.lng);
+      });
+    }
+  }
+
+  function refreshOpenPopup() {
+    if (!activePopup || !activePopupFeature) return;
+    const isOpen = typeof activePopup.isOpen === 'function' ? activePopup.isOpen() : false;
+    if (!isOpen) return;
+    updatingPopup = true;
+    try {
+      activePopup.setHTML(buildBinPopupHtml(activePopupFeature));
+      wirePopupActions();
+    } finally {
+      updatingPopup = false;
+    }
+  }
+
+  function openBinPopup(feature) {
+    if (!feature || !feature.geometry || !Array.isArray(feature.geometry.coordinates)) return;
+    const snapshot = {
+      type: 'Feature',
+      properties: { ...(feature.properties || {}) },
+      geometry: { type: 'Point', coordinates: feature.geometry.coordinates.slice() }
+    };
+    if (!activePopup) {
+      activePopup = new maplibregl.Popup({ closeButton: true, closeOnClick: true });
+      activePopup.on('close', () => {
+        if (!updatingPopup) activePopupFeature = null;
+      });
+    }
+    const alreadyOpen = typeof activePopup.isOpen === 'function' && activePopup.isOpen();
+    activePopupFeature = snapshot;
+    updatingPopup = true;
+    try {
+      activePopup.setLngLat(snapshot.geometry.coordinates).setHTML(buildBinPopupHtml(snapshot));
+      if (!alreadyOpen) {
+        activePopup.addTo(map);
+      }
+      wirePopupActions();
+    } finally {
+      updatingPopup = false;
+    }
   }
 
   function addSourcesAndLayers() {
@@ -2230,7 +2320,7 @@ out body;`;
         HIGHLIGHT_INDEX = -1;
         renderSuggestions();
       } catch (err) {
-        if (err?.name !== 'AbortError') {
+        if (err?.name !== 'AbortError' && navigator.onLine !== false) {
           console.warn('Photon autocomplete failed', err);
         }
       }
@@ -2334,7 +2424,9 @@ out body;`;
         if (err?.name !== 'AbortError') {
           networkFailed = true;
           if (err?.status === 429) rateLimited = true;
-          console.warn('Geocode lookup failed', err);
+          if (navigator.onLine !== false) {
+            console.warn('Geocode lookup failed', err);
+          }
         }
       }
     }
@@ -2460,6 +2552,7 @@ out body;`;
           } else {
             setStatus(`Centered on your location${accPart}.`, { clearAfterMs: 3200 });
           }
+          refreshOpenPopup();
           if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
         },
         (err) => {
@@ -2572,7 +2665,16 @@ out body;`;
       return;
     }
     if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      const hadSuggestions = CURRENT_SUGGESTIONS.length > 0;
+      clearSuggestionTimers();
+      abortGeocode();
       hideSuggestions();
+      if (!hadSuggestions && DID_YOU_MEAN_EL && !DID_YOU_MEAN_EL.hidden) {
+        hideDidYouMean();
+      }
+      SEARCH_INPUT.blur();
     }
   });
 
@@ -2604,25 +2706,49 @@ out body;`;
     }
 
     if (e.ctrlKey || e.metaKey) return;
+    const isAltGraph = typeof e.getModifierState === 'function' && e.getModifierState('AltGraph');
     const target = e.target;
-    const isTypingTarget = target && (
-      target.tagName === 'INPUT' ||
+    const isNonSearchTypingTarget = target && (
       target.tagName === 'TEXTAREA' ||
       target.tagName === 'SELECT' ||
       target.isContentEditable
     );
+
+    const isLocateShortcut = e.altKey && !e.shiftKey && !isAltGraph &&
+      (e.code === 'KeyL' || String(e.key || '').toLowerCase() === 'l' || e.key === '\u00ac');
+    if (isLocateShortcut && !isNonSearchTypingTarget) {
+      e.preventDefault();
+      if (document.activeElement === SEARCH_INPUT) {
+        clearSuggestionTimers();
+        abortGeocode();
+        hideSuggestions();
+        SEARCH_INPUT.blur();
+      }
+      locateOnce();
+      return;
+    }
+
+    const isTypingTarget = isNonSearchTypingTarget || (target && target.tagName === 'INPUT');
     if (isTypingTarget) return;
 
     if (e.key === '/' && !e.altKey) {
       e.preventDefault();
       SEARCH_INPUT.focus();
       SEARCH_INPUT.select();
-      return;
     }
-    if (e.altKey && !e.shiftKey && (e.code === 'KeyL' || String(e.key || '').toLowerCase() === 'l')) {
-      e.preventDefault();
-      locateOnce();
-    }
+  });
+
+  let resizeRaf = null;
+  window.addEventListener('resize', () => {
+    if (resizeRaf) return;
+    resizeRaf = window.requestAnimationFrame(() => {
+      resizeRaf = null;
+      if (typeof map.resize === 'function') map.resize();
+      updateFilterCounts();
+      if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
+        renderNearestPanel();
+      }
+    });
   });
 
   LOCATE_BTN.addEventListener('click', locateOnce);
