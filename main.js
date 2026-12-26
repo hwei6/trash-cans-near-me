@@ -3,6 +3,7 @@ const GEOCODE_ENDPOINT = 'https://photon.komoot.io/api/';
 
 const LS_FEATURES_KEY = 'tcnm:features:v2';
 const LS_CELLS_KEY = 'tcnm:cells:v2';
+const LS_PREFS_KEY = 'tcnm:prefs:v1';
 const LEGACY_KEYS = [
   'tcnm:features:v1',
   'tcnm:ts:v1',
@@ -26,12 +27,63 @@ const GEOCODE_TIMEOUT_MS = 10000;
 const GEOCODE_DEBOUNCE_MS = 350;
 const GEOCODE_MIN_CHARS = 3;
 const GEOCODE_CACHE_MAX = 50;
+const GEOCODE_POSITIVE_TTL_MS = 1000 * 60 * 10;
+const GEOCODE_NEGATIVE_TTL_MS = 1000 * 60;
+
+const US_DEFAULT_BIAS = [-98.5795, 39.8283];
+const NEAREST_LIST_LIMIT = 8;
+const NEAREST_MAX_FALLBACK_METERS = 50000;
+const USER_ORIGIN_MAX_DIST_METERS = 25000;
 
 const BACKOFF_BASE_MS = 3000;
 const BACKOFF_MAX_MS = 60000;
 
 const DIRECT_LOCAL_MATCH_SCORE = 390;
-const FALLBACK_LOCAL_MATCH_SCORE = 300;
+const DID_YOU_MEAN_MIN_SCORE = 215;
+
+const AMBIGUOUS_LOCAL_NAMES = new Set([
+  'portland',
+  'cambridge',
+  'san jose',
+  'jacksonville',
+  'columbus',
+  'kansas city',
+  'washington'
+]);
+
+const US_STATE_NAMES = {
+  al: 'alabama', ak: 'alaska', az: 'arizona', ar: 'arkansas', ca: 'california',
+  co: 'colorado', ct: 'connecticut', de: 'delaware', dc: 'district of columbia',
+  fl: 'florida', ga: 'georgia', hi: 'hawaii', id: 'idaho', il: 'illinois',
+  in: 'indiana', ia: 'iowa', ks: 'kansas', ky: 'kentucky', la: 'louisiana',
+  me: 'maine', md: 'maryland', ma: 'massachusetts', mi: 'michigan', mn: 'minnesota',
+  ms: 'mississippi', mo: 'missouri', mt: 'montana', ne: 'nebraska', nv: 'nevada',
+  nh: 'new hampshire', nj: 'new jersey', nm: 'new mexico', ny: 'new york',
+  nc: 'north carolina', nd: 'north dakota', oh: 'ohio', ok: 'oklahoma', or: 'oregon',
+  pa: 'pennsylvania', ri: 'rhode island', sc: 'south carolina', sd: 'south dakota',
+  tn: 'tennessee', tx: 'texas', ut: 'utah', vt: 'vermont', va: 'virginia',
+  wa: 'washington', wv: 'west virginia', wi: 'wisconsin', wy: 'wyoming'
+};
+
+const US_STATE_ABBR_BY_NAME = Object.fromEntries(
+  Object.entries(US_STATE_NAMES).map(([abbr, name]) => [name, abbr])
+);
+
+const ADDRESS_STOPWORDS = new Set([
+  'st', 'street', 'ave', 'avenue', 'rd', 'road', 'blvd', 'boulevard',
+  'dr', 'drive', 'ln', 'lane', 'ct', 'court', 'pl', 'place', 'way',
+  'pkwy', 'parkway', 'cir', 'circle', 'sq', 'square', 'n', 's', 'e', 'w',
+  'north', 'south', 'east', 'west', 'ne', 'nw', 'se', 'sw',
+  'apt', 'suite', 'ste', 'unit', 'us', 'usa', 'united', 'states', 'of', 'the'
+]);
+
+const CATEGORY_DOT_CLASS = {
+  trash: 'trash',
+  recycling: 'recycle',
+  waste_disposal: 'waste-disposal',
+  bag: 'bag',
+  other: 'other'
+};
 
 export const CATEGORY_META = {
   trash: { label: 'Waste basket', plural: 'waste baskets', color: '#16a34a' },
@@ -54,36 +106,36 @@ const CATEGORY_COLOR_EXPRESSION = (() => {
 
 const LOCAL_PLACES = [
   { name: 'New York City, NY', subtitle: 'Five boroughs', center: [-74.0060, 40.7128], zoom: 13, tokens: ['nyc', 'new york', 'manhattan', 'brooklyn'] },
-  { name: 'Los Angeles, CA', subtitle: 'Southern California', center: [-118.2437, 34.0522], zoom: 13, tokens: ['los angeles', 'la', 'hollywood'] },
+  { name: 'Los Angeles, CA', subtitle: 'Southern California', center: [-118.2437, 34.0522], zoom: 13, tokens: ['los angeles', 'la', 'hollywood', 'dtla', 'downtown la'] },
   { name: 'Chicago, IL', subtitle: 'Lakefront & Loop', center: [-87.6298, 41.8781], zoom: 13, tokens: ['chicago', 'chi', 'windy city'] },
   { name: 'Houston, TX', subtitle: 'Downtown & Midtown', center: [-95.3698, 29.7604], zoom: 13, tokens: ['houston', 'htx'] },
   { name: 'Phoenix, AZ', subtitle: 'Valley of the Sun', center: [-112.0740, 33.4484], zoom: 13, tokens: ['phoenix', 'phx'] },
-  { name: 'Philadelphia, PA', subtitle: 'Center City', center: [-75.1652, 39.9526], zoom: 13.2, tokens: ['philadelphia', 'philly'] },
+  { name: 'Philadelphia, PA', subtitle: 'Center City', center: [-75.1652, 39.9526], zoom: 13.2, tokens: ['philadelphia', 'philly', 'phila'] },
   { name: 'San Antonio, TX', subtitle: 'River Walk', center: [-98.4936, 29.4241], zoom: 13.2, tokens: ['san antonio', 'satx', 'alamo'] },
   { name: 'San Diego, CA', subtitle: 'Gaslamp & Balboa', center: [-117.1611, 32.7157], zoom: 13.2, tokens: ['san diego', 'sd'] },
   { name: 'Dallas, TX', subtitle: 'Downtown & Uptown', center: [-96.7970, 32.7767], zoom: 13, tokens: ['dallas', 'dfw'] },
   { name: 'San Jose, CA', subtitle: 'Silicon Valley core', center: [-121.8863, 37.3382], zoom: 13.2, tokens: ['san jose', 'sj'] },
   { name: 'Austin, TX', subtitle: 'Downtown & UT', center: [-97.7431, 30.2672], zoom: 13.2, tokens: ['austin', 'atx'] },
   { name: 'Jacksonville, FL', subtitle: 'River city', center: [-81.6557, 30.3322], zoom: 13, tokens: ['jacksonville', 'jax'] },
-  { name: 'San Francisco, CA', subtitle: 'Bay Area hub', center: [-122.4194, 37.7749], zoom: 13.2, tokens: ['san francisco', 'sf', 'frisco'] },
+  { name: 'San Francisco, CA', subtitle: 'Bay Area hub', center: [-122.4194, 37.7749], zoom: 13.2, tokens: ['san francisco', 'sf', 'frisco', 'bay area'] },
   { name: 'Seattle, WA', subtitle: 'Puget Sound', center: [-122.3321, 47.6062], zoom: 13.2, tokens: ['seattle', 'sea'] },
   { name: 'Denver, CO', subtitle: 'Mile High City', center: [-104.9903, 39.7392], zoom: 13, tokens: ['denver', 'mile high'] },
-  { name: 'Miami, FL', subtitle: 'South Beach & Downtown', center: [-80.1918, 25.7617], zoom: 13.2, tokens: ['miami', 'miami beach'] },
+  { name: 'Miami, FL', subtitle: 'South Beach & Downtown', center: [-80.1918, 25.7617], zoom: 13.2, tokens: ['miami', 'miami beach', 'mia'] },
   { name: 'Atlanta, GA', subtitle: 'Downtown & Midtown', center: [-84.3880, 33.7490], zoom: 13, tokens: ['atlanta', 'atl'] },
-  { name: 'Washington, DC', subtitle: 'National Capital', center: [-77.0369, 38.9072], zoom: 13.2, tokens: ['washington dc', 'dc', 'district of columbia'] },
+  { name: 'Washington, DC', subtitle: 'National Capital', center: [-77.0369, 38.9072], zoom: 13.2, tokens: ['washington', 'washington dc', 'dc', 'district of columbia'] },
   { name: 'Portland, OR', subtitle: 'Bridges & Pearl', center: [-122.6765, 45.5234], zoom: 13.2, tokens: ['portland', 'pdx'] },
   { name: 'Las Vegas, NV', subtitle: 'The Strip & Downtown', center: [-115.1398, 36.1699], zoom: 13.2, tokens: ['las vegas', 'vegas', 'lv'] },
-  { name: 'Minneapolis, MN', subtitle: 'Twin Cities', center: [-93.2650, 44.9778], zoom: 13.2, tokens: ['minneapolis', 'mpls'] },
+  { name: 'Minneapolis, MN', subtitle: 'Twin Cities', center: [-93.2650, 44.9778], zoom: 13.2, tokens: ['minneapolis', 'mpls', 'twin cities'] },
   { name: 'Detroit, MI', subtitle: 'Motor City', center: [-83.0458, 42.3314], zoom: 13, tokens: ['detroit', 'motor city'] },
   { name: 'Boston, MA', subtitle: 'City proper', center: [-71.057, 42.3601], zoom: 13.2, tokens: ['boston', 'bos'] },
-  { name: 'Cambridge, MA', subtitle: 'Across the Charles', center: [-71.1056, 42.3736], zoom: 13.5, tokens: ['cambridge', 'kendall', 'mit'] },
+  { name: 'Cambridge, MA', subtitle: 'Across the Charles', center: [-71.1056, 42.3736], zoom: 13.5, tokens: ['cambridge', 'kendall', 'mit', 'harvard square'] },
   { name: 'Somerville, MA', subtitle: 'Squares & Assembly', center: [-71.0995, 42.3876], zoom: 13.5, tokens: ['somerville', 'davis square'] },
   { name: 'Philadelphia Suburbs, PA', subtitle: 'Main Line', center: [-75.2738, 40.0405], zoom: 13, tokens: ['main line', 'ardmore'] },
   { name: 'Nashville, TN', subtitle: 'Music City', center: [-86.7816, 36.1627], zoom: 13.2, tokens: ['nashville', 'music city'] },
   { name: 'Charlotte, NC', subtitle: 'Uptown', center: [-80.8431, 35.2271], zoom: 13, tokens: ['charlotte', 'clt'] },
   { name: 'Pittsburgh, PA', subtitle: 'Three Rivers', center: [-79.9959, 40.4406], zoom: 13.2, tokens: ['pittsburgh', 'steel city'] },
   { name: 'Columbus, OH', subtitle: 'Short North', center: [-82.9988, 39.9612], zoom: 13, tokens: ['columbus', 'cbus'] },
-  { name: 'Salt Lake City, UT', subtitle: 'Wasatch Front', center: [-111.8910, 40.7608], zoom: 13.2, tokens: ['salt lake city', 'slc'] },
+  { name: 'Salt Lake City, UT', subtitle: 'Wasatch Front', center: [-111.8910, 40.7608], zoom: 13.2, tokens: ['salt lake city', 'salt lake', 'slc'] },
   { name: 'New Orleans, LA', subtitle: 'French Quarter', center: [-90.0715, 29.9511], zoom: 13.2, tokens: ['new orleans', 'nola'] },
   { name: 'Kansas City, MO', subtitle: 'Downtown & Plaza', center: [-94.5786, 39.0997], zoom: 13, tokens: ['kansas city', 'kc'] },
   { name: 'Honolulu, HI', subtitle: 'Oahu core', center: [-157.8583, 21.3069], zoom: 13.2, tokens: ['honolulu', 'oahu', 'waikiki'] },
@@ -165,33 +217,118 @@ export function slugify(str) {
   return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-function levenshtein(a, b) {
+function normalizeWords(str) {
+  return (str || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function basePlaceName(name) {
+  return slugify(String(name || '').split(',')[0]);
+}
+
+function normalizeStateCode(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (US_STATE_NAMES[raw]) return raw;
+  return US_STATE_ABBR_BY_NAME[raw] || '';
+}
+
+function getPlaceStateCode(place) {
+  if (!place) return '';
+  const fromProp = normalizeStateCode(place.state);
+  if (fromProp) return fromProp;
+  const parts = String(place.name || '').split(',');
+  if (parts.length >= 2) {
+    return normalizeStateCode(parts[parts.length - 1]);
+  }
+  return '';
+}
+
+function extractTrailingStateCode(words) {
+  if (!Array.isArray(words) || words.length < 2) return '';
+  const last = words[words.length - 1];
+  if (last === 'la' || last === 'in') return '';
+  return US_STATE_NAMES[last] ? last : '';
+}
+
+// Optimal string alignment distance: treats adjacent transpositions as cost 1.
+export function damerauLevenshtein(a, b) {
   if (a === b) return 0;
   const aLen = a.length;
   const bLen = b.length;
   if (aLen === 0) return bLen;
   if (bLen === 0) return aLen;
-  const prev = Array.from({ length: bLen + 1 }, (_, j) => j);
+
+  let prev2 = null;
+  let prev = Array.from({ length: bLen + 1 }, (_, j) => j);
   for (let i = 1; i <= aLen; i++) {
-    let diag = prev[0];
-    prev[0] = i;
+    const curr = new Array(bLen + 1);
+    curr[0] = i;
     for (let j = 1; j <= bLen; j++) {
-      const temp = prev[j];
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + cost);
-      diag = temp;
+      let val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1] && prev2) {
+        val = Math.min(val, prev2[j - 2] + 1);
+      }
+      curr[j] = val;
     }
+    prev2 = prev;
+    prev = curr;
   }
   return prev[bLen];
 }
 
-export function scorePlace(normalizedQuery, place) {
+function fuzzyMatchRatio(q, t, allowShortFuzzy = false) {
+  if (!q || !t) return { matched: false, dist: Infinity, exact: false, quality: 0 };
+  if (q === t) return { matched: true, dist: 0, exact: true, quality: 1 };
+  if (q.length >= 3 && t.startsWith(q)) {
+    return { matched: true, dist: 0, exact: false, quality: 0.78 + 0.15 * (q.length / t.length) };
+  }
+  const minLenOk = (q.length >= 4 && t.length >= 4) || (allowShortFuzzy && q.length === 3 && t.length >= 4);
+  if (!minLenOk) return { matched: false, dist: Infinity, exact: false, quality: 0 };
+  const maxLen = Math.max(q.length, t.length);
+  const lenDiff = Math.abs(q.length - t.length);
+  if (lenDiff > 2) return { matched: false, dist: Infinity, exact: false, quality: 0 };
+  const maxDist = maxLen <= 6 ? 1 : 2;
+  const dist = damerauLevenshtein(q, t);
+  if (dist > maxDist) return { matched: false, dist, exact: false, quality: 0 };
+  if (maxLen >= 7 && (1 - dist / maxLen) < 0.7) {
+    return { matched: false, dist, exact: false, quality: 0 };
+  }
+  return { matched: true, dist, exact: false, quality: Math.max(0.45, 0.74 - dist * 0.1) };
+}
+
+function hasStateMismatch(queryWords, place) {
+  if (queryWords.length < 2) return false;
+  const last = queryWords[queryWords.length - 1];
+  const trailingState = extractTrailingStateCode(queryWords);
+  if (!trailingState) return false;
+  const placeState = getPlaceStateCode(place);
+  if (!placeState) {
+    return Boolean(place?.countrycode && place.countrycode !== 'us');
+  }
+  if (trailingState === 'or' && queryWords[queryWords.length - 2] === 'portland') {
+    return placeState !== 'or';
+  }
+  if (last === trailingState && placeState !== trailingState) {
+    return true;
+  }
+  return false;
+}
+
+export function scorePlace(rawQuery, place) {
+  const normalizedQuery = slugify(rawQuery);
   if (!normalizedQuery || normalizedQuery.length < 2) return 0;
-  let best = 0;
+
+  const qWords = normalizeWords(rawQuery);
   const tokens = [place.name, ...(place.tokens || [])];
-  for (const token of tokens) {
-    const normalizedToken = slugify(token);
-    if (!normalizedToken) continue;
+  const normalizedTokens = tokens.map((t) => slugify(t)).filter(Boolean);
+  const hasExactToken = normalizedTokens.includes(normalizedQuery);
+  if (!hasExactToken && hasStateMismatch(qWords, place)) {
+    return 0;
+  }
+
+  let best = 0;
+  for (const normalizedToken of normalizedTokens) {
     if (normalizedToken === normalizedQuery) {
       best = Math.max(best, 400);
       continue;
@@ -210,19 +347,42 @@ export function scorePlace(normalizedQuery, place) {
       if (idx >= 0) {
         best = Math.max(best, Math.max(180, 220 - idx * 2));
       }
-      if (normalizedToken.length >= 4) {
-        const maxLen = Math.max(normalizedQuery.length, normalizedToken.length);
-        const lenDiff = Math.abs(normalizedQuery.length - normalizedToken.length);
-        if (lenDiff <= 2) {
-          const maxDist = maxLen <= 6 ? 1 : 2;
-          const dist = levenshtein(normalizedQuery, normalizedToken);
-          if (dist <= maxDist) {
-            best = Math.max(best, 260 - dist * 20);
-          }
-        }
+      const fuzzy = fuzzyMatchRatio(normalizedQuery, normalizedToken, false);
+      if (fuzzy.matched) {
+        best = Math.max(best, 260 - fuzzy.dist * 20);
       }
     }
   }
+
+  if (qWords.length >= 2 && best < DIRECT_LOCAL_MATCH_SCORE) {
+    const candidateWords = [...new Set(tokens.flatMap((t) => normalizeWords(t)))];
+    const hasExactAnchor = qWords.some((qw) => qw.length >= 3 && candidateWords.includes(qw));
+    let matchedCount = 0;
+    let totalQuality = 0;
+    let usedFuzzy = false;
+    for (const qw of qWords) {
+      let wordBest = { matched: false, dist: Infinity, exact: false, quality: 0 };
+      for (const cw of candidateWords) {
+        const m = fuzzyMatchRatio(qw, cw, hasExactAnchor);
+        if (m.matched && m.quality > wordBest.quality) {
+          wordBest = m;
+        }
+      }
+      if (wordBest.matched) {
+        matchedCount += 1;
+        totalQuality += wordBest.quality;
+        if (wordBest.dist > 0) usedFuzzy = true;
+      }
+    }
+    if (matchedCount === qWords.length) {
+      const avgQuality = totalQuality / qWords.length;
+      const multiScore = usedFuzzy
+        ? Math.round(215 + avgQuality * 45)
+        : Math.round(280 + avgQuality * 65);
+      best = Math.max(best, Math.min(multiScore, 360));
+    }
+  }
+
   return best;
 }
 
@@ -230,7 +390,7 @@ export function rankPlaces(query) {
   const normalizedQuery = slugify(query);
   if (normalizedQuery.length < 2) return [];
   return LOCAL_PLACES
-    .map((place) => ({ place, score: scorePlace(normalizedQuery, place) }))
+    .map((place) => ({ place, score: scorePlace(query, place) }))
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score);
 }
@@ -285,11 +445,178 @@ export function parsePhotonFeatures(geojson) {
       subtitle,
       center: [lon, lat],
       bounds,
-      zoom: defaultZoom
+      zoom: defaultZoom,
+      streetLine,
+      state: p.state || '',
+      countrycode: p.countrycode ? String(p.countrycode).toLowerCase() : '',
+      postcode: p.postcode ? String(p.postcode) : '',
+      osmKey: p.osm_key || '',
+      osmValue: p.osm_value || ''
     });
   }
 
   return results;
+}
+
+export function scorePhotonResult(query, place) {
+  const empty = { score: 0, exact: false, fuzzy: false, isStreetAddress: false };
+  const trimmed = String(query || '').trim();
+  if (!trimmed || !place || !place.name) return empty;
+
+  const qWords = normalizeWords(trimmed);
+  if (!qWords.length) return empty;
+
+  if (hasStateMismatch(qWords, place)) return empty;
+
+  const isPostal = /^\d{5}(-\d{4})?$/.test(trimmed);
+  if (isPostal) {
+    const zip5 = trimmed.slice(0, 5);
+    const postcode = String(place.postcode || '');
+    const combined = `${place.name} ${place.subtitle || ''}`;
+    if (postcode.startsWith(zip5) || combined.includes(zip5)) {
+      return { score: 380, exact: true, fuzzy: false, isStreetAddress: false };
+    }
+    return empty;
+  }
+
+  const normalizedQuery = slugify(trimmed);
+  const titleSlug = slugify(place.name);
+  const baseSlug = basePlaceName(place.name);
+  const isStreetAddress = /^\d+\s+[a-z0-9]/i.test(trimmed);
+
+  const haystackWords = [...new Set([
+    ...normalizeWords(place.name),
+    ...normalizeWords(place.streetLine),
+    ...normalizeWords(place.subtitle),
+    ...normalizeWords(place.postcode),
+    ...normalizeWords(getPlaceStateCode(place))
+  ])];
+
+  if (isStreetAddress) {
+    const houseNum = qWords[0];
+    const hasHouseNum = haystackWords.includes(houseNum);
+    const streetWords = qWords.slice(1).filter((w) => w.length >= 2 && !ADDRESS_STOPWORDS.has(w));
+    if (!streetWords.length) return empty;
+    let matched = 0;
+    let usedFuzzy = false;
+    for (const sw of streetWords) {
+      let ok = false;
+      for (const hw of haystackWords) {
+        const m = fuzzyMatchRatio(sw, hw, false);
+        if (m.matched) {
+          ok = true;
+          if (m.dist > 0) usedFuzzy = true;
+          break;
+        }
+      }
+      if (ok) matched += 1;
+    }
+    const needed = Math.ceil(streetWords.length * 0.67);
+    if (matched >= needed && (hasHouseNum || matched === streetWords.length)) {
+      return {
+        score: usedFuzzy ? 290 : (hasHouseNum ? 385 : 340),
+        exact: hasHouseNum && !usedFuzzy && matched === streetWords.length,
+        fuzzy: usedFuzzy,
+        isStreetAddress: true
+      };
+    }
+    return empty;
+  }
+
+  if (titleSlug === normalizedQuery || baseSlug === normalizedQuery) {
+    return { score: 400, exact: true, fuzzy: false, isStreetAddress: false };
+  }
+
+  if (normalizedQuery.length >= 3 && (titleSlug.startsWith(normalizedQuery) || baseSlug.startsWith(normalizedQuery))) {
+    return { score: 330, exact: false, fuzzy: false, isStreetAddress: false };
+  }
+
+  const meaningfulWords = qWords.length >= 3
+    ? qWords.filter((w) => !ADDRESS_STOPWORDS.has(w))
+    : qWords;
+  const checkWords = meaningfulWords.length ? meaningfulWords : qWords;
+  const hasExactAnchor = checkWords.some((qw) => qw.length >= 3 && haystackWords.includes(qw));
+
+  let matchedCount = 0;
+  let usedFuzzy = false;
+  let anyPrefixOnly = false;
+  let totalQuality = 0;
+  for (const qw of checkWords) {
+    let wordBest = { matched: false, dist: Infinity, exact: false, quality: 0 };
+    for (const hw of haystackWords) {
+      const m = fuzzyMatchRatio(qw, hw, hasExactAnchor);
+      if (m.matched && m.quality > wordBest.quality) {
+        wordBest = m;
+      }
+    }
+    if (wordBest.matched) {
+      matchedCount += 1;
+      totalQuality += wordBest.quality;
+      if (wordBest.dist > 0) usedFuzzy = true;
+      else if (!wordBest.exact) anyPrefixOnly = true;
+    }
+  }
+
+  const requiredCount = checkWords.length <= 2
+    ? checkWords.length
+    : Math.max(2, Math.ceil(checkWords.length * 0.67));
+
+  if (matchedCount >= requiredCount) {
+    const avgQuality = totalQuality / checkWords.length;
+    const score = usedFuzzy
+      ? Math.round(215 + avgQuality * 45)
+      : Math.round(280 + avgQuality * 95);
+    return {
+      score,
+      exact: !usedFuzzy && !anyPrefixOnly && matchedCount === checkWords.length,
+      fuzzy: usedFuzzy,
+      isStreetAddress: false
+    };
+  }
+
+  if (normalizedQuery.length >= 4) {
+    const fuzzy = fuzzyMatchRatio(normalizedQuery, baseSlug, false);
+    if (fuzzy.matched) {
+      return { score: 260 - fuzzy.dist * 20, exact: false, fuzzy: true, isStreetAddress: false };
+    }
+    if (titleSlug.includes(normalizedQuery)) {
+      return { score: 240, exact: false, fuzzy: false, isStreetAddress: false };
+    }
+  }
+
+  return empty;
+}
+
+export function isPhotonResultRelevant(query, place) {
+  return scorePhotonResult(query, place).score > 0;
+}
+
+function isSamePlace(a, b) {
+  if (!a || !b) return false;
+  const baseA = basePlaceName(a.name);
+  const baseB = basePlaceName(b.name);
+  if (!baseA || !baseB || baseA !== baseB) return false;
+  const stateA = getPlaceStateCode(a);
+  const stateB = getPlaceStateCode(b);
+  if (stateA && stateB && stateA !== stateB) return false;
+  if (Array.isArray(a.center) && Array.isArray(b.center)) {
+    return haversineMeters(a.center, b.center) < 15000;
+  }
+  return true;
+}
+
+export function dedupeSuggestions(localEntries, remotePlaces, limit = 7) {
+  const merged = [...(localEntries || [])];
+  const acceptedPlaces = merged.map((e) => e.place);
+  for (const place of remotePlaces || []) {
+    if (!place) continue;
+    if (acceptedPlaces.some((existing) => isSamePlace(existing, place))) {
+      continue;
+    }
+    acceptedPlaces.push(place);
+    merged.push({ place, score: 250, remote: true });
+  }
+  return merged.slice(0, limit);
 }
 
 export function haversineMeters([lng1, lat1], [lng2, lat2]) {
@@ -304,11 +631,22 @@ export function haversineMeters([lng1, lat1], [lng2, lat2]) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function formatDistance(meters) {
+export function formatDistance(meters, unit = 'imperial') {
   if (!Number.isFinite(meters) || meters < 0) return '';
-  if (meters < 1000) return `${Math.round(meters)} m`;
+  if (unit === 'metric') {
+    if (meters < 1000) return `${Math.round(meters)} m`;
+    const km = meters / 1000;
+    return km < 10 ? `${km.toFixed(1)} km` : `${Math.round(km)} km`;
+  }
   const miles = meters / 1609.344;
+  if (miles < 0.1) return `${Math.round(meters * 3.28084)} ft`;
   return miles < 10 ? `${miles.toFixed(1)} mi` : `${Math.round(miles)} mi`;
+}
+
+export function formatAccuracy(meters, unit = 'imperial') {
+  if (!Number.isFinite(meters) || meters < 0) return '';
+  if (unit === 'metric') return `${Math.round(meters)} m`;
+  return `${Math.round(meters * 3.28084)} ft`;
 }
 
 export function buildCirclePolygon([lng, lat], radiusMeters, steps = 36) {
@@ -345,6 +683,114 @@ export function pruneExpiredCells(cellsRaw, now = Date.now(), maxAgeMs = CACHE_M
     }
   }
   return { activeCells, expiredIds };
+}
+
+export function trimFeatureListToBudget(features, cellsMap, maxFeatures = MAX_CACHED_FEATURES) {
+  let nextFeatures = Array.isArray(features) ? features : [];
+  const nextCells = new Map(cellsMap instanceof Map ? cellsMap : Object.entries(cellsMap || {}));
+  if (nextFeatures.length <= maxFeatures) {
+    return { features: nextFeatures, cells: nextCells };
+  }
+
+  const sortedCells = [...nextCells.entries()].sort((a, b) => a[1] - b[1]);
+  while (nextFeatures.length > maxFeatures && sortedCells.length) {
+    const [oldestCellId] = sortedCells.shift();
+    nextCells.delete(oldestCellId);
+    nextFeatures = nextFeatures.filter((f) => f.properties?.__cell !== oldestCellId);
+  }
+
+  if (nextFeatures.length > maxFeatures) {
+    const hadFeatures = new Set();
+    for (const f of nextFeatures) {
+      if (f.properties?.__cell) hadFeatures.add(f.properties.__cell);
+    }
+    nextFeatures = nextFeatures.slice(nextFeatures.length - maxFeatures);
+    const remainingCells = new Set();
+    for (const f of nextFeatures) {
+      if (f.properties?.__cell) remainingCells.add(f.properties.__cell);
+    }
+    // Remove cells that lost every feature so they can be re-fetched cleanly later.
+    for (const id of hadFeatures) {
+      if (!remainingCells.has(id)) nextCells.delete(id);
+    }
+  }
+
+  return { features: nextFeatures, cells: nextCells };
+}
+
+function isCoordInBounds(coords, bounds) {
+  if (!bounds || !Array.isArray(coords) || coords.length < 2) return false;
+  const [lng, lat] = coords;
+  if (lat < bounds.south || lat > bounds.north) return false;
+  if (bounds.west <= bounds.east) {
+    return lng >= bounds.west && lng <= bounds.east;
+  }
+  return lng >= bounds.west || lng <= bounds.east;
+}
+
+export function countByCategoryInBounds(features, bounds) {
+  const counts = { all: 0, trash: 0, recycling: 0, waste_disposal: 0, bag: 0, other: 0 };
+  if (!bounds) return counts;
+  for (const f of features || []) {
+    if (!isCoordInBounds(f?.geometry?.coordinates, bounds)) continue;
+    counts.all += 1;
+    const cls = f?.properties?.__class || 'other';
+    if (Object.prototype.hasOwnProperty.call(counts, cls)) {
+      counts[cls] += 1;
+    } else {
+      counts.other += 1;
+    }
+  }
+  return counts;
+}
+
+export function filterAndSortNearest(
+  features,
+  filter,
+  originLngLat,
+  bounds,
+  { limit = NEAREST_LIST_LIMIT, maxFallbackMeters = NEAREST_MAX_FALLBACK_METERS } = {}
+) {
+  const all = Array.isArray(features) ? features : [];
+  let totalAllInBounds = 0;
+  let totalCachedForFilter = 0;
+  const inBoundsEntries = [];
+  const outBoundsEntries = [];
+
+  for (const f of all) {
+    const coords = f?.geometry?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 2) continue;
+    const inView = isCoordInBounds(coords, bounds);
+    if (inView) totalAllInBounds += 1;
+    if (filter && filter !== 'all' && f?.properties?.__class !== filter) continue;
+    totalCachedForFilter += 1;
+    const distanceMeters = haversineMeters(originLngLat, coords);
+    if (inView) {
+      inBoundsEntries.push({ feature: f, distanceMeters });
+    } else if (distanceMeters <= maxFallbackMeters) {
+      outBoundsEntries.push({ feature: f, distanceMeters });
+    }
+  }
+
+  inBoundsEntries.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  if (inBoundsEntries.length > 0) {
+    return {
+      items: inBoundsEntries.slice(0, limit),
+      totalInBounds: inBoundsEntries.length,
+      totalCachedForFilter,
+      totalAllInBounds,
+      usingFallback: false
+    };
+  }
+
+  outBoundsEntries.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  return {
+    items: outBoundsEntries.slice(0, limit),
+    totalInBounds: 0,
+    totalCachedForFilter,
+    totalAllInBounds,
+    usingFallback: outBoundsEntries.length > 0
+  };
 }
 
 function isValidPointFeature(f) {
@@ -428,41 +874,68 @@ function prefersReducedMotion() {
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+let labelCanvas = null;
+
 function renderClusterLabelImage(label) {
   if (typeof document === 'undefined') return null;
   const text = String(label || '');
   if (!text) return null;
   const scale = 2;
   const font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
-  const canvas = document.createElement('canvas');
-  const measureCtx = canvas.getContext('2d');
+  if (!labelCanvas) {
+    labelCanvas = document.createElement('canvas');
+  }
+  const measureCtx = labelCanvas.getContext('2d');
   if (!measureCtx) return null;
   measureCtx.font = font;
   const logicalWidth = Math.max(24, Math.ceil(measureCtx.measureText(text).width) + 8);
   const logicalHeight = 20;
-  canvas.width = logicalWidth * scale;
-  canvas.height = logicalHeight * scale;
-  const ctx = canvas.getContext('2d');
+  const targetW = logicalWidth * scale;
+  const targetH = logicalHeight * scale;
+  if (labelCanvas.width !== targetW) labelCanvas.width = targetW;
+  if (labelCanvas.height !== targetH) labelCanvas.height = targetH;
+  const ctx = labelCanvas.getContext('2d');
   if (!ctx) return null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, targetW, targetH);
   ctx.scale(scale, scale);
   ctx.font = font;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
   ctx.fillText(text, logicalWidth / 2, logicalHeight / 2 + 0.5);
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const imageData = ctx.getImageData(0, 0, targetW, targetH);
   return { width: imageData.width, height: imageData.height, data: imageData.data };
 }
 
 function initApp() {
   const STATUS = document.getElementById('status');
   const OFFLINE_BANNER = document.getElementById('offlineBanner');
+  const DID_YOU_MEAN_EL = document.getElementById('didYouMean');
   const FILTER_CHIPS = [...document.querySelectorAll('.chip')];
   const SEARCH_FORM = document.getElementById('searchForm');
   const SEARCH_INPUT = document.getElementById('search');
   const LOCATE_BTN = document.getElementById('locateBtn');
+  const LOCATE_LABEL_DESKTOP = LOCATE_BTN?.querySelector('.label-desktop');
+  const LOCATE_LABEL_MOBILE = LOCATE_BTN?.querySelector('.label-mobile');
   const SEARCH_SUGGESTIONS_EL = document.getElementById('searchSuggestions');
   const MAP_EL = document.getElementById('map');
+
+  const SETTINGS_BTN = document.getElementById('settingsBtn');
+  const SETTINGS_PANEL = document.getElementById('settingsPanel');
+  const UNIT_BTNS = [...document.querySelectorAll('.unit-btn')];
+  const CLEAR_CACHE_BTN = document.getElementById('clearCacheBtn');
+  const CLEAR_CACHE_CONFIRM = document.getElementById('clearCacheConfirm');
+  const CONFIRM_CLEAR_CACHE_BTN = document.getElementById('confirmClearCacheBtn');
+  const CANCEL_CLEAR_CACHE_BTN = document.getElementById('cancelClearCacheBtn');
+  const SETTINGS_STATUS = document.getElementById('settingsStatus');
+
+  const NEAREST_TOGGLE = document.getElementById('nearestToggle');
+  const NEAREST_PANEL = document.getElementById('nearestPanel');
+  const NEAREST_SUBTITLE = document.getElementById('nearestSubtitle');
+  const NEAREST_CONTENT = document.getElementById('nearestContent');
+  const NEAREST_CLOSE_BTN = document.getElementById('nearestCloseBtn');
+  const BOTTOM_SHEET = document.querySelector('.bottom-sheet');
 
   let ALL_FEATURES = [];
   let ACTIVE_FILTER = 'all';
@@ -470,22 +943,51 @@ function initApp() {
   let HIGHLIGHT_INDEX = -1;
   let LAST_USER_LOCATION = null;
   let userMarker = null;
+  let UNIT_SYSTEM = loadUnitPreference();
+  let LOCATE_ACTIVE = false;
 
   let GEOCODE_ABORT = null;
+  let OVERPASS_ABORT = null;
+  let activeCell = null;
+  let searchGeneration = 0;
   let geocodeDebounceTimer = null;
   let suggestionHideTimer = null;
   let statusTimer = null;
   let lastErrorStatusTs = 0;
 
+  let activePopup = null;
+  let activePopupFeature = null;
+
   const COMPLETED_CELLS = new Map();
   const REQUESTED_CELLS = new Set();
   const FETCH_QUEUE = [];
   let FETCH_ACTIVE = false;
+  let batchAdded = 0;
+  let lastAddedTs = 0;
   let CONSECUTIVE_FAILURES = 0;
   let BACKOFF_UNTIL_MS = 0;
   let backoffRetryTimer = null;
   let LAST_ZOOM_HINT_TS = 0;
   const GEOCODE_CACHE = new Map();
+
+  function loadUnitPreference() {
+    try {
+      const raw = localStorage.getItem(LS_PREFS_KEY);
+      if (!raw) return 'imperial';
+      const parsed = JSON.parse(raw);
+      return parsed?.unit === 'metric' ? 'metric' : 'imperial';
+    } catch {
+      return 'imperial';
+    }
+  }
+
+  function saveUnitPreference(unit) {
+    try {
+      localStorage.setItem(LS_PREFS_KEY, JSON.stringify({ unit }));
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }
 
   function setStatus(msg, { clearAfterMs = 0 } = {}) {
     if (statusTimer) {
@@ -501,6 +1003,10 @@ function initApp() {
     }
   }
 
+  function setSettingsStatus(msg) {
+    if (SETTINGS_STATUS) SETTINGS_STATUS.textContent = msg;
+  }
+
   function updateOnlineStatus() {
     if (!OFFLINE_BANNER) return;
     OFFLINE_BANNER.hidden = navigator.onLine !== false;
@@ -509,6 +1015,7 @@ function initApp() {
   window.addEventListener('online', () => {
     updateOnlineStatus();
     setStatus('Back online.', { clearAfterMs: 2200 });
+    processFetchQueue();
   });
   window.addEventListener('offline', () => {
     updateOnlineStatus();
@@ -556,7 +1063,7 @@ function initApp() {
     map = new maplibregl.Map({
       container: 'map',
       style: MAP_STYLE,
-      center: [-98.5795, 39.8283],
+      center: US_DEFAULT_BIAS,
       zoom: 4.4,
       maxZoom: 19,
       minZoom: 3,
@@ -569,10 +1076,11 @@ function initApp() {
     return;
   }
 
+  let scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-right');
   map.addControl(new maplibregl.FullscreenControl(), 'top-right');
-  map.addControl(new maplibregl.ScaleControl({ unit: 'imperial', maxWidth: 150 }), 'top-left');
+  map.addControl(scaleControl, 'top-left');
 
   map.on('styleimagemissing', (e) => {
     const prefix = 'cluster-count:';
@@ -597,6 +1105,73 @@ function initApp() {
     });
   }
 
+  function syncUnitButtons() {
+    UNIT_BTNS.forEach((btn) => {
+      const isSelected = btn.dataset.unit === UNIT_SYSTEM;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    });
+  }
+
+  function applyUnitSystem(unit, { persist = true, announce = false } = {}) {
+    UNIT_SYSTEM = unit === 'metric' ? 'metric' : 'imperial';
+    if (persist) saveUnitPreference(UNIT_SYSTEM);
+    syncUnitButtons();
+    if (typeof scaleControl.setUnit === 'function') {
+      scaleControl.setUnit(UNIT_SYSTEM);
+    } else {
+      try {
+        map.removeControl(scaleControl);
+      } catch {
+        // Ignore if not attached.
+      }
+      scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
+      map.addControl(scaleControl, 'top-left');
+    }
+    if (activePopup && activePopup.isOpen && activePopup.isOpen() && activePopupFeature) {
+      openBinPopup(activePopupFeature);
+    }
+    if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
+      renderNearestPanel();
+    }
+    if (announce) {
+      setSettingsStatus(`Distance units set to ${UNIT_SYSTEM === 'metric' ? 'km / m' : 'mi / ft'}.`);
+    }
+  }
+  syncUnitButtons();
+
+  function getViewportBoundsObj() {
+    const b = map.getBounds && map.getBounds();
+    if (!b) return null;
+    const sw = b.getSouthWest();
+    const ne = b.getNorthEast();
+    return { west: sw.lng, south: sw.lat, east: ne.lng, north: ne.lat };
+  }
+
+  function bboxesIntersect(a, b) {
+    if (!a || !b) return false;
+    const [aw, as, ae, an] = a;
+    return aw <= b.east && ae >= b.west && as <= b.north && an >= b.south;
+  }
+
+  function updateFilterCounts() {
+    const bounds = getViewportBoundsObj();
+    const showCounts = ALL_FEATURES.length > 0 || map.getZoom() >= MIN_FETCH_ZOOM;
+    const counts = showCounts ? countByCategoryInBounds(ALL_FEATURES, bounds) : null;
+    FILTER_CHIPS.forEach((chip) => {
+      const key = chip.dataset.filter || 'all';
+      const baseLabel = chip.dataset.label || chip.textContent.trim();
+      chip.textContent = '';
+      chip.appendChild(document.createTextNode(baseLabel));
+      if (counts) {
+        const badge = document.createElement('span');
+        badge.className = 'chip-count';
+        badge.textContent = String(counts[key] ?? 0);
+        chip.appendChild(badge);
+      }
+    });
+  }
+
   function clearLegacyKeys() {
     LEGACY_KEYS.forEach((key) => {
       try {
@@ -608,15 +1183,11 @@ function initApp() {
   }
 
   function trimFeaturesToBudget() {
-    if (ALL_FEATURES.length <= MAX_CACHED_FEATURES) return;
-    const sortedCells = [...COMPLETED_CELLS.entries()].sort((a, b) => a[1] - b[1]);
-    while (ALL_FEATURES.length > MAX_CACHED_FEATURES && sortedCells.length) {
-      const [oldestCellId] = sortedCells.shift();
-      COMPLETED_CELLS.delete(oldestCellId);
-      ALL_FEATURES = ALL_FEATURES.filter((f) => f.properties?.__cell !== oldestCellId);
-    }
-    if (ALL_FEATURES.length > MAX_CACHED_FEATURES) {
-      ALL_FEATURES = ALL_FEATURES.slice(ALL_FEATURES.length - MAX_CACHED_FEATURES);
+    const trimmed = trimFeatureListToBudget(ALL_FEATURES, COMPLETED_CELLS, MAX_CACHED_FEATURES);
+    ALL_FEATURES = trimmed.features;
+    if (trimmed.cells.size !== COMPLETED_CELLS.size) {
+      COMPLETED_CELLS.clear();
+      trimmed.cells.forEach((ts, id) => COMPLETED_CELLS.set(id, ts));
     }
   }
 
@@ -675,6 +1246,8 @@ function initApp() {
       }
 
       applyFilterToSource(ACTIVE_FILTER);
+      updateFilterCounts();
+      if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
       if (ALL_FEATURES.length) {
         setStatus(`Loaded ${ALL_FEATURES.length} cached bins.`, { clearAfterMs: 2600 });
       }
@@ -685,6 +1258,60 @@ function initApp() {
       COMPLETED_CELLS.clear();
       ALL_FEATURES = [];
     }
+  }
+
+  async function clearCachedData() {
+    cancelPendingCells({ includeForced: true, abortActive: true });
+    if (backoffRetryTimer) {
+      clearTimeout(backoffRetryTimer);
+      backoffRetryTimer = null;
+    }
+    BACKOFF_UNTIL_MS = 0;
+    CONSECUTIVE_FAILURES = 0;
+    batchAdded = 0;
+    lastAddedTs = 0;
+    ALL_FEATURES = [];
+    COMPLETED_CELLS.clear();
+    REQUESTED_CELLS.clear();
+    GEOCODE_CACHE.clear();
+    if (activePopup) {
+      activePopup.remove();
+      activePopupFeature = null;
+    }
+
+    let storageError = false;
+    [LS_FEATURES_KEY, LS_CELLS_KEY, ...LEGACY_KEYS].forEach((key) => {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        storageError = true;
+      }
+    });
+
+    if (typeof caches !== 'undefined' && caches.keys) {
+      try {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter((k) => k.startsWith('tcnm-runtime-'))
+            .map((k) => caches.delete(k))
+        );
+      } catch {
+        storageError = true;
+      }
+    }
+
+    applyFilterToSource(ACTIVE_FILTER);
+    updateFilterCounts();
+    if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
+    if (CLEAR_CACHE_CONFIRM) CLEAR_CACHE_CONFIRM.hidden = true;
+    if (CLEAR_CACHE_BTN) CLEAR_CACHE_BTN.hidden = false;
+
+    const msg = storageError
+      ? 'Cleared in-memory bins; some browser storage could not be removed.'
+      : 'Cleared cached bins and map tiles.';
+    setSettingsStatus(msg);
+    setStatus(msg, { clearAfterMs: 3200 });
   }
 
   function quantize(value) {
@@ -746,17 +1373,34 @@ function initApp() {
     const { merged, added } = mergeDedup(ALL_FEATURES, normalized);
     if (!added) return 0;
     ALL_FEATURES = merged;
+    lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
     saveCache();
+    updateFilterCounts();
+    if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
     setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600 });
     return added;
   }
 
-  function clearPendingNonForcedCells() {
+  function cancelPendingCells({ includeForced = false, abortActive = false, keepBounds = null } = {}) {
+    if (includeForced) {
+      batchAdded = 0;
+      lastAddedTs = 0;
+    }
     for (let i = FETCH_QUEUE.length - 1; i >= 0; i--) {
-      if (!FETCH_QUEUE[i].force) {
+      if (includeForced || !FETCH_QUEUE[i].force) {
         REQUESTED_CELLS.delete(FETCH_QUEUE[i].id);
         FETCH_QUEUE.splice(i, 1);
+      }
+    }
+    if (FETCH_ACTIVE && OVERPASS_ABORT) {
+      const shouldAbort = abortActive || (keepBounds && activeCell && !bboxesIntersect(activeCell.bbox, keepBounds));
+      if (shouldAbort) {
+        try {
+          OVERPASS_ABORT.abort();
+        } catch {
+          // Ignore abort errors.
+        }
       }
     }
   }
@@ -792,7 +1436,9 @@ function initApp() {
 
     const now = Date.now();
     if (now < BACKOFF_UNTIL_MS) {
-      scheduleBackoffRetry(BACKOFF_UNTIL_MS - now);
+      if (navigator.onLine !== false) {
+        scheduleBackoffRetry(BACKOFF_UNTIL_MS - now);
+      }
       return;
     }
 
@@ -801,22 +1447,32 @@ function initApp() {
 
     if (map.getZoom() < MIN_FETCH_ZOOM && !cell.force) {
       REQUESTED_CELLS.delete(cell.id);
-      clearPendingNonForcedCells();
+      cancelPendingCells({ includeForced: false });
       return;
     }
 
     FETCH_ACTIVE = true;
-    setStatus('Loading bins...');
+    activeCell = cell;
+    const controller = new AbortController();
+    OVERPASS_ABORT = controller;
+    if (batchAdded === 0 && (Date.now() - lastAddedTs > 5000)) {
+      setStatus('Loading bins...');
+    }
     try {
-      const features = await fetchOverpassBBox(cell.bbox);
+      const features = await fetchOverpassBBox(cell.bbox, controller);
       CONSECUTIVE_FAILURES = 0;
       BACKOFF_UNTIL_MS = 0;
       const added = integrateFeatures(features, 'Overpass', cell.id);
+      batchAdded += added;
       COMPLETED_CELLS.set(cell.id, Date.now());
       REQUESTED_CELLS.delete(cell.id);
       if (!added) {
         saveCache();
-        setStatus('No new bins found in this area.', { clearAfterMs: 2200 });
+        if (!FETCH_QUEUE.length && batchAdded === 0 && (Date.now() - lastAddedTs > 5000)) {
+          setStatus('No new bins found in this area.', { clearAfterMs: 2200 });
+        } else if (!FETCH_QUEUE.length && STATUS.textContent === 'Loading bins...') {
+          setStatus('', { clearAfterMs: 0 });
+        }
       }
       if (LAST_USER_LOCATION && added > 0) {
         const [w, s, e, n] = cell.bbox;
@@ -826,25 +1482,36 @@ function initApp() {
         }
       }
     } catch (err) {
-      console.warn('Cell fetch failed', err);
       REQUESTED_CELLS.delete(cell.id);
-      CONSECUTIVE_FAILURES += 1;
-      const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : 0;
-      const computedDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** (CONSECUTIVE_FAILURES - 1)));
-      const delayMs = Math.max(computedDelay, retryAfterMs);
-      BACKOFF_UNTIL_MS = Date.now() + delayMs;
-      const secs = Math.ceil(delayMs / 1000);
-      const msg = err?.status === 429
-        ? `Overpass rate limit hit. Pausing retries for ${secs}s.`
-        : `Overpass fetch failed. Retry available in ${secs}s.`;
-      setStatus(msg, { clearAfterMs: Math.min(8000, delayMs + 1000) });
-      return;
+      if (err?.name === 'AbortError' && !err.timedOut) {
+        // Intentional cancellation on new search or far pan; proceed with queued cells.
+      } else {
+        console.warn('Cell fetch failed', err);
+        CONSECUTIVE_FAILURES += 1;
+        const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : 0;
+        const computedDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** (CONSECUTIVE_FAILURES - 1)));
+        const delayMs = Math.max(computedDelay, retryAfterMs);
+        BACKOFF_UNTIL_MS = Date.now() + delayMs;
+        const secs = Math.ceil(delayMs / 1000);
+        const msg = err?.status === 429
+          ? `Overpass rate limit hit. Pausing retries for ${secs}s.`
+          : `Overpass fetch failed. Retry available in ${secs}s.`;
+        setStatus(msg, { clearAfterMs: Math.min(8000, delayMs + 1000) });
+        if (FETCH_QUEUE.length && navigator.onLine !== false) {
+          scheduleBackoffRetry(delayMs);
+        }
+        return;
+      }
     } finally {
+      if (OVERPASS_ABORT === controller) OVERPASS_ABORT = null;
+      if (activeCell === cell) activeCell = null;
       FETCH_ACTIVE = false;
     }
 
     if (FETCH_QUEUE.length) {
       processFetchQueue();
+    } else {
+      batchAdded = 0;
     }
   }
 
@@ -852,7 +1519,7 @@ function initApp() {
     if (!bounds) return;
     const force = Boolean(options.force);
     if (!force && map.getZoom() < MIN_FETCH_ZOOM) {
-      clearPendingNonForcedCells();
+      cancelPendingCells({ includeForced: false, abortActive: Boolean(activeCell && !activeCell.force) });
       if (Date.now() - LAST_ZOOM_HINT_TS > 3000) {
         setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000 });
         LAST_ZOOM_HINT_TS = Date.now();
@@ -870,7 +1537,7 @@ function initApp() {
     );
   }
 
-  async function fetchOverpassBBox(bbox) {
+  async function fetchOverpassBBox(bbox, controller = new AbortController()) {
     if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) {
       throw new Error('Invalid bounding box');
     }
@@ -880,7 +1547,6 @@ function initApp() {
   node["amenity"="waste_basket"](${s},${w},${n},${e});
   node["amenity"="waste_disposal"](${s},${w},${n},${e});
   node["amenity"="recycling"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="excrement_bags"](${s},${w},${n},${e});
   node["amenity"="vending_machine"]["vending"="dog_excrement_bags"](${s},${w},${n},${e});
   node["amenity"="vending_machine"]["vending"="dog_waste_bags"](${s},${w},${n},${e});
   node["amenity"="vending_machine"]["vending"="pet_waste_bags"](${s},${w},${n},${e});
@@ -890,8 +1556,11 @@ function initApp() {
 );
 out body;`;
     const body = new URLSearchParams({ data: query });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, OVERPASS_TIMEOUT_MS);
     let resp;
     try {
       resp = await fetch(OVERPASS_ENDPOINT, {
@@ -904,6 +1573,11 @@ out body;`;
         mode: 'cors',
         signal: controller.signal
       });
+    } catch (err) {
+      if (timedOut && err && typeof err === 'object') {
+        err.timedOut = true;
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -951,7 +1625,166 @@ out body;`;
     const nearest = findNearestBin([LAST_USER_LOCATION.lng, LAST_USER_LOCATION.lat], ACTIVE_FILTER);
     if (!nearest || nearest.distanceMeters > 10000) return;
     const meta = CATEGORY_META[nearest.feature.properties?.__class] || CATEGORY_META.other;
-    setStatus(`Nearest ${meta.label.toLowerCase()}: ${formatDistance(nearest.distanceMeters)} away.`, { clearAfterMs: 4200 });
+    setStatus(`Nearest ${meta.label.toLowerCase()}: ${formatDistance(nearest.distanceMeters, UNIT_SYSTEM)} away.`, { clearAfterMs: 4200 });
+  }
+
+  function getNearestOrigin() {
+    const center = map.getCenter();
+    const mapCoords = center ? [center.lng, center.lat] : US_DEFAULT_BIAS;
+    if (LAST_USER_LOCATION) {
+      const userCoords = [LAST_USER_LOCATION.lng, LAST_USER_LOCATION.lat];
+      const bounds = getViewportBoundsObj();
+      const inView = isCoordInBounds(userCoords, bounds);
+      if (inView || haversineMeters(userCoords, mapCoords) <= USER_ORIGIN_MAX_DIST_METERS) {
+        return { coords: userCoords, isUserLocation: true };
+      }
+    }
+    return { coords: mapCoords, isUserLocation: false };
+  }
+
+  function focusFeatureOnMap(feature) {
+    const coords = feature?.geometry?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 2) return;
+    const targetZoom = Math.min(Math.max(map.getZoom(), 16.5), map.getMaxZoom() - 0.2);
+    map.easeTo({
+      center: coords,
+      zoom: targetZoom,
+      duration: prefersReducedMotion() ? 0 : 450
+    });
+    openBinPopup(feature);
+  }
+
+  function renderNearestPanel() {
+    if (!NEAREST_PANEL || !NEAREST_CONTENT || !NEAREST_SUBTITLE) return;
+    const { coords, isUserLocation } = getNearestOrigin();
+    const bounds = getViewportBoundsObj();
+    const result = filterAndSortNearest(ALL_FEATURES, ACTIVE_FILTER, coords, bounds, {
+      limit: NEAREST_LIST_LIMIT,
+      maxFallbackMeters: NEAREST_MAX_FALLBACK_METERS
+    });
+
+    const originText = isUserLocation ? 'Closest to your location' : 'Closest to map center';
+    NEAREST_SUBTITLE.textContent = result.usingFallback
+      ? `${originText} (nearby cached)`
+      : originText;
+
+    NEAREST_CONTENT.textContent = '';
+
+    if (!result.items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'nearest-empty';
+      const meta = CATEGORY_META[ACTIVE_FILTER];
+      const msg = document.createElement('span');
+      if (!ALL_FEATURES.length) {
+        msg.textContent = FETCH_ACTIVE
+          ? 'Loading bins for this area...'
+          : `Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`;
+      } else if (ACTIVE_FILTER !== 'all' && result.totalAllInBounds > 0) {
+        const plural = meta ? meta.plural : 'bins';
+        msg.textContent = `No ${plural} in this view (${result.totalAllInBounds} other bin${result.totalAllInBounds === 1 ? '' : 's'} visible).`;
+      } else if (ACTIVE_FILTER !== 'all' && result.totalCachedForFilter > 0) {
+        const plural = meta ? meta.plural : 'bins';
+        msg.textContent = `No ${plural} near this view (${result.totalCachedForFilter} cached elsewhere).`;
+      } else {
+        msg.textContent = 'No bins loaded near this view yet.';
+      }
+      empty.appendChild(msg);
+
+      if (ACTIVE_FILTER !== 'all' && result.totalAllInBounds > 0) {
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'secondary-btn';
+        resetBtn.textContent = 'Show all categories';
+        resetBtn.addEventListener('click', () => setActiveFilter('all'));
+        empty.appendChild(resetBtn);
+      }
+      NEAREST_CONTENT.appendChild(empty);
+      return;
+    }
+
+    const list = document.createElement('ul');
+    list.className = 'nearest-list';
+    for (const { feature, distanceMeters } of result.items) {
+      const p = feature.properties || {};
+      const cls = p.__class || 'other';
+      const meta = CATEGORY_META[cls] || CATEGORY_META.other;
+      const [lng, lat] = feature.geometry.coordinates;
+      const name = p.name || meta.label || 'Public receptacle';
+      const recycling = listRecyclingTags(p);
+      const detailText = recycling ? `${meta.label} · ${recycling}` : (p.operator ? `${meta.label} · ${p.operator}` : meta.label);
+
+      const li = document.createElement('li');
+      li.className = 'nearest-item';
+
+      const dot = document.createElement('span');
+      dot.className = `dot ${CATEGORY_DOT_CLASS[cls] || 'other'}`;
+      dot.setAttribute('aria-hidden', 'true');
+
+      const info = document.createElement('div');
+      info.className = 'nearest-info';
+      const titleBtn = document.createElement('button');
+      titleBtn.type = 'button';
+      titleBtn.className = 'nearest-title-btn';
+      titleBtn.textContent = name;
+      titleBtn.addEventListener('click', () => focusFeatureOnMap(feature));
+      const metaEl = document.createElement('span');
+      metaEl.className = 'nearest-meta';
+      metaEl.textContent = detailText;
+      info.appendChild(titleBtn);
+      info.appendChild(metaEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'nearest-actions';
+      const distEl = document.createElement('span');
+      distEl.className = 'nearest-distance';
+      distEl.textContent = formatDistance(distanceMeters, UNIT_SYSTEM);
+      const dirLink = document.createElement('a');
+      dirLink.href = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
+      dirLink.target = '_blank';
+      dirLink.rel = 'noopener noreferrer';
+      dirLink.textContent = 'Directions';
+      const geoLink = document.createElement('a');
+      geoLink.href = `geo:${lat},${lng}`;
+      geoLink.textContent = 'Maps';
+      actions.appendChild(distEl);
+      actions.appendChild(dirLink);
+      actions.appendChild(geoLink);
+
+      li.appendChild(dot);
+      li.appendChild(info);
+      li.appendChild(actions);
+      list.appendChild(li);
+    }
+    NEAREST_CONTENT.appendChild(list);
+  }
+
+  function setNearestOpen(open, { returnFocus = false } = {}) {
+    if (!NEAREST_PANEL || !NEAREST_TOGGLE) return;
+    const nextOpen = Boolean(open);
+    NEAREST_PANEL.hidden = !nextOpen;
+    NEAREST_TOGGLE.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    if (BOTTOM_SHEET) {
+      BOTTOM_SHEET.classList.toggle('nearest-open', nextOpen);
+    }
+    if (nextOpen) {
+      renderNearestPanel();
+    } else if (returnFocus) {
+      NEAREST_TOGGLE.focus();
+    }
+  }
+
+  function setSettingsOpen(open, { returnFocus = false } = {}) {
+    if (!SETTINGS_PANEL || !SETTINGS_BTN) return;
+    const nextOpen = Boolean(open);
+    SETTINGS_PANEL.hidden = !nextOpen;
+    SETTINGS_BTN.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    if (!nextOpen) {
+      if (CLEAR_CACHE_CONFIRM) CLEAR_CACHE_CONFIRM.hidden = true;
+      if (CLEAR_CACHE_BTN) CLEAR_CACHE_BTN.hidden = false;
+      if (returnFocus) SETTINGS_BTN.focus();
+    } else {
+      setSettingsStatus('');
+    }
   }
 
   function updateUserLocationOverlay(lng, lat, accuracy) {
@@ -972,6 +1805,46 @@ out body;`;
     } else {
       src.setData(asGeoJSON([]));
     }
+  }
+
+  function openBinPopup(feature) {
+    if (!feature || !feature.geometry || !Array.isArray(feature.geometry.coordinates)) return;
+    if (!activePopup) {
+      activePopup = new maplibregl.Popup({ closeButton: true, closeOnClick: true });
+      activePopup.on('close', () => {
+        activePopupFeature = null;
+      });
+    }
+    const p = feature.properties || {};
+    const cls = p.__class || 'other';
+    const meta = CATEGORY_META[cls] || CATEGORY_META.other;
+    const src = p.source || 'Unknown';
+    const name = p.name || meta.label || 'Public receptacle';
+    const coord = feature.geometry.coordinates.slice();
+    const [lng, lat] = coord;
+    const distText = LAST_USER_LOCATION
+      ? `<div class="popup-distance">${escapeHtml(formatDistance(haversineMeters([LAST_USER_LOCATION.lng, LAST_USER_LOCATION.lat], coord), UNIT_SYSTEM))} away</div>`
+      : '';
+    const detailItems = buildFeatureDetails(p)
+      .map((row) => `<li class="detail-item"><span class="label">${escapeHtml(row.label)}</span><span class="value">${escapeHtml(row.value)}</span></li>`)
+      .join('');
+    const detailSection = detailItems ? `<ul class="detail-list">${detailItems}</ul>` : '';
+    const osmDirUrl = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
+    const geoUrl = `geo:${lat},${lng}`;
+    const html = `
+      <div class="popup">
+        <h3>${escapeHtml(name)}</h3>
+        <div class="muted">${escapeHtml(meta.label)} &middot; Source: ${escapeHtml(src)}</div>
+        ${distText}
+        ${detailSection}
+        <div class="popup-actions">
+          <a href="${escapeHtml(osmDirUrl)}" target="_blank" rel="noopener noreferrer">Directions (OSM)</a>
+          <a href="${escapeHtml(geoUrl)}">Open in maps app</a>
+        </div>
+        <div class="muted"><a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer">Report or edit on OpenStreetMap</a></div>
+      </div>`;
+    activePopupFeature = feature;
+    activePopup.setLngLat(coord).setHTML(html).addTo(map);
   }
 
   function addSourcesAndLayers() {
@@ -1056,39 +1929,9 @@ out body;`;
       }
     });
 
-    const popup = new maplibregl.Popup({ closeButton: true, closeOnClick: true });
     map.on('click', 'unclustered-point', (e) => {
       if (!e.features || !e.features.length) return;
-      const f = e.features[0];
-      const p = f.properties || {};
-      const cls = p.__class || 'other';
-      const meta = CATEGORY_META[cls] || CATEGORY_META.other;
-      const src = p.source || 'Unknown';
-      const name = p.name || meta.label || 'Public receptacle';
-      const coord = f.geometry.coordinates.slice();
-      const [lng, lat] = coord;
-      const distText = LAST_USER_LOCATION
-        ? `<div class="popup-distance">${escapeHtml(formatDistance(haversineMeters([LAST_USER_LOCATION.lng, LAST_USER_LOCATION.lat], coord)))} away</div>`
-        : '';
-      const detailItems = buildFeatureDetails(p)
-        .map((row) => `<li class="detail-item"><span class="label">${escapeHtml(row.label)}</span><span class="value">${escapeHtml(row.value)}</span></li>`)
-        .join('');
-      const detailSection = detailItems ? `<ul class="detail-list">${detailItems}</ul>` : '';
-      const osmDirUrl = `https://www.openstreetmap.org/directions?to=${encodeURIComponent(`${lat},${lng}`)}`;
-      const geoUrl = `geo:${lat},${lng}`;
-      const html = `
-        <div class="popup">
-          <h3>${escapeHtml(name)}</h3>
-          <div class="muted">${escapeHtml(meta.label)} &middot; Source: ${escapeHtml(src)}</div>
-          ${distText}
-          ${detailSection}
-          <div class="popup-actions">
-            <a href="${escapeHtml(osmDirUrl)}" target="_blank" rel="noopener noreferrer">Directions (OSM)</a>
-            <a href="${escapeHtml(geoUrl)}">Open in maps app</a>
-          </div>
-          <div class="muted"><a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer">Report or edit on OpenStreetMap</a></div>
-        </div>`;
-      popup.setLngLat(coord).setHTML(html).addTo(map);
+      openBinPopup(e.features[0]);
     });
 
     map.on('click', 'clusters', async (e) => {
@@ -1125,6 +1968,46 @@ out body;`;
     return filtered.length;
   }
 
+  function setActiveFilter(filter) {
+    ACTIVE_FILTER = filter || 'all';
+    FILTER_CHIPS.forEach((c) => {
+      const isMatch = (c.dataset.filter || 'all') === ACTIVE_FILTER;
+      c.classList.toggle('active', isMatch);
+      c.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+    });
+    const totalFiltered = applyFilterToSource(ACTIVE_FILTER);
+    const bounds = getViewportBoundsObj();
+    const counts = countByCategoryInBounds(ALL_FEATURES, bounds);
+    const viewCount = counts[ACTIVE_FILTER] ?? 0;
+    updateFilterCounts();
+    if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
+      renderNearestPanel();
+    }
+
+    const meta = CATEGORY_META[ACTIVE_FILTER];
+    if (!ALL_FEATURES.length) {
+      setStatus(FETCH_ACTIVE ? 'Loading bins...' : 'Zoom in or search a city to load bins.', { clearAfterMs: 2500 });
+      return;
+    }
+    if (ACTIVE_FILTER === 'all') {
+      if (viewCount === 0) {
+        setStatus(`No bins in this view (${totalFiltered} cached elsewhere).`, { clearAfterMs: 2600 });
+      } else {
+        setStatus(`Showing ${viewCount} bin${viewCount === 1 ? '' : 's'} in view.`, { clearAfterMs: 2200 });
+      }
+      return;
+    }
+    const plural = meta ? (meta.plural || `${meta.label.toLowerCase()}s`) : 'locations';
+    const singular = meta ? meta.label.toLowerCase() : 'location';
+    if (viewCount === 0 && totalFiltered > 0) {
+      setStatus(`No ${plural} in view (${totalFiltered} elsewhere in cache).`, { clearAfterMs: 2800 });
+    } else if (viewCount === 0) {
+      setStatus(`No ${plural} loaded in this area.`, { clearAfterMs: 2600 });
+    } else {
+      setStatus(`Showing ${viewCount} ${viewCount === 1 ? singular : plural} in view.`, { clearAfterMs: 2200 });
+    }
+  }
+
   function clearSuggestionTimers() {
     if (suggestionHideTimer) {
       clearTimeout(suggestionHideTimer);
@@ -1134,6 +2017,16 @@ out body;`;
       clearTimeout(geocodeDebounceTimer);
       geocodeDebounceTimer = null;
     }
+  }
+
+  function abortGeocode() {
+    if (!GEOCODE_ABORT) return;
+    try {
+      GEOCODE_ABORT.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+    GEOCODE_ABORT = null;
   }
 
   function renderSuggestions() {
@@ -1189,21 +2082,46 @@ out body;`;
     SEARCH_INPUT.removeAttribute('aria-activedescendant');
   }
 
-  function mergeSuggestions(localEntries, remotePlaces) {
-    const merged = [...localEntries];
-    const seen = new Set(localEntries.map((e) => slugify(e.place.name)));
-    for (const place of remotePlaces || []) {
-      const key = slugify(place.name);
-      if (seen.has(key) && localEntries.length > 0 && place.center) {
-        const dup = localEntries.find((e) =>
-          haversineMeters(e.place.center, place.center) < 5000
-        );
-        if (dup) continue;
-      }
-      seen.add(key);
-      merged.push({ place, score: 250, remote: true });
-    }
-    return merged.slice(0, 7);
+  function hideDidYouMean() {
+    if (!DID_YOU_MEAN_EL) return;
+    DID_YOU_MEAN_EL.hidden = true;
+    DID_YOU_MEAN_EL.textContent = '';
+  }
+
+  function showDidYouMean(places, label = 'Did you mean:') {
+    if (!DID_YOU_MEAN_EL || !places || !places.length) return;
+    DID_YOU_MEAN_EL.textContent = '';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'did-you-mean-label';
+    labelSpan.textContent = label;
+    DID_YOU_MEAN_EL.appendChild(labelSpan);
+
+    places.slice(0, 3).forEach((place) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'did-you-mean-btn';
+      const displayName = place.state && !place.name.includes(',')
+        ? `${place.name}, ${place.state}`
+        : place.name;
+      btn.textContent = displayName;
+      btn.addEventListener('click', () => {
+        SEARCH_INPUT.value = displayName;
+        hideDidYouMean();
+        flyToPlace(place);
+      });
+      DID_YOU_MEAN_EL.appendChild(btn);
+    });
+
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'did-you-mean-dismiss';
+    dismiss.setAttribute('aria-label', 'Dismiss suggestions');
+    dismiss.textContent = '\u00d7';
+    dismiss.addEventListener('click', hideDidYouMean);
+    DID_YOU_MEAN_EL.appendChild(dismiss);
+
+    DID_YOU_MEAN_EL.hidden = false;
   }
 
   async function geocodePhoton(query) {
@@ -1211,20 +2129,22 @@ out body;`;
     if (trimmed.length < GEOCODE_MIN_CHARS) return [];
 
     const center = map.getCenter();
-    const useBias = map.getZoom() >= 6 && center;
-    const biasKey = useBias ? `${Math.round(center.lat * 2)}:${Math.round(center.lng * 2)}` : 'none';
+    const useViewportBias = map.getZoom() >= 5 && center;
+    const biasLat = useViewportBias ? center.lat : US_DEFAULT_BIAS[1];
+    const biasLon = useViewportBias ? center.lng : US_DEFAULT_BIAS[0];
+    const biasKey = useViewportBias ? `${Math.round(biasLat * 2)}:${Math.round(biasLon * 2)}` : 'us';
     const cacheKey = `${trimmed.toLowerCase()}|${biasKey}`;
-    if (GEOCODE_CACHE.has(cacheKey)) {
-      return GEOCODE_CACHE.get(cacheKey);
+
+    const cached = GEOCODE_CACHE.get(cacheKey);
+    if (cached) {
+      const ttl = cached.results.length ? GEOCODE_POSITIVE_TTL_MS : GEOCODE_NEGATIVE_TTL_MS;
+      if ((Date.now() - cached.ts) <= ttl) {
+        return cached.results;
+      }
+      GEOCODE_CACHE.delete(cacheKey);
     }
 
-    if (GEOCODE_ABORT) {
-      try {
-        GEOCODE_ABORT.abort();
-      } catch {
-        // Ignore abort errors.
-      }
-    }
+    abortGeocode();
 
     const controller = new AbortController();
     GEOCODE_ABORT = controller;
@@ -1237,12 +2157,10 @@ out body;`;
     const params = new URLSearchParams({
       q: trimmed,
       limit: '6',
-      lang: 'en'
+      lang: 'en',
+      lat: biasLat.toFixed(4),
+      lon: biasLon.toFixed(4)
     });
-    if (useBias) {
-      params.set('lat', center.lat.toFixed(4));
-      params.set('lon', center.lng.toFixed(4));
-    }
 
     let resp;
     try {
@@ -1262,7 +2180,15 @@ out body;`;
       if (GEOCODE_ABORT === controller) GEOCODE_ABORT = null;
     }
 
-    if (!resp.ok) throw new Error(`Geocoder error ${resp.status}`);
+    if (!resp.ok) {
+      const err = new Error(`Geocoder error ${resp.status}`);
+      err.status = resp.status;
+      const retryAfter = resp.headers.get('Retry-After');
+      if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
+        err.retryAfterMs = parseInt(retryAfter.trim(), 10) * 1000;
+      }
+      throw err;
+    }
     const data = await resp.json();
     const parsed = parsePhotonFeatures(data);
 
@@ -1270,22 +2196,18 @@ out body;`;
       const oldestKey = GEOCODE_CACHE.keys().next().value;
       GEOCODE_CACHE.delete(oldestKey);
     }
-    GEOCODE_CACHE.set(cacheKey, parsed);
+    GEOCODE_CACHE.set(cacheKey, { results: parsed, ts: Date.now() });
     return parsed;
   }
 
   function updateSuggestions(query) {
-    if (suggestionHideTimer) {
-      clearTimeout(suggestionHideTimer);
-      suggestionHideTimer = null;
-    }
-    if (geocodeDebounceTimer) {
-      clearTimeout(geocodeDebounceTimer);
-      geocodeDebounceTimer = null;
-    }
+    clearSuggestionTimers();
+    hideDidYouMean();
+    const gen = ++searchGeneration;
 
     const trimmed = (query || '').trim();
     if (!trimmed) {
+      abortGeocode();
       hideSuggestions();
       return;
     }
@@ -1299,11 +2221,12 @@ out body;`;
 
     geocodeDebounceTimer = setTimeout(async () => {
       geocodeDebounceTimer = null;
-      if ((SEARCH_INPUT.value || '').trim() !== trimmed) return;
+      if (gen !== searchGeneration || (SEARCH_INPUT.value || '').trim() !== trimmed) return;
       try {
         const remotePlaces = await geocodePhoton(trimmed);
-        if ((SEARCH_INPUT.value || '').trim() !== trimmed) return;
-        CURRENT_SUGGESTIONS = mergeSuggestions(localEntries, remotePlaces);
+        if (gen !== searchGeneration || (SEARCH_INPUT.value || '').trim() !== trimmed) return;
+        const relevantRemote = remotePlaces.filter((place) => isPhotonResultRelevant(trimmed, place));
+        CURRENT_SUGGESTIONS = dedupeSuggestions(localEntries, relevantRemote, 7);
         HIGHLIGHT_INDEX = -1;
         renderSuggestions();
       } catch (err) {
@@ -1328,7 +2251,12 @@ out body;`;
 
   function flyToPlace(place) {
     if (!place || !Array.isArray(place.center) || !place.center.every(Number.isFinite)) return;
+    searchGeneration += 1;
+    abortGeocode();
     hideSuggestions();
+    hideDidYouMean();
+    cancelPendingCells({ includeForced: true, abortActive: true });
+
     const duration = prefersReducedMotion() ? 0 : 700;
     const targetMaxZoom = Math.min(16, map.getMaxZoom());
 
@@ -1355,7 +2283,9 @@ out body;`;
   }
 
   function commitSuggestion(index) {
+    searchGeneration += 1;
     clearSuggestionTimers();
+    abortGeocode();
     const entry = CURRENT_SUGGESTIONS[index];
     if (!entry) return;
     SEARCH_INPUT.value = entry.place.name;
@@ -1369,53 +2299,129 @@ out body;`;
       return;
     }
 
+    const gen = ++searchGeneration;
     clearSuggestionTimers();
+    abortGeocode();
     hideSuggestions();
+    hideDidYouMean();
 
     const ranked = rankPlaces(query);
     const bestLocal = ranked.length ? ranked[0] : null;
-    if (bestLocal && bestLocal.score >= DIRECT_LOCAL_MATCH_SCORE) {
+    const isAmbiguousBare = bestLocal &&
+      bestLocal.score >= DIRECT_LOCAL_MATCH_SCORE &&
+      AMBIGUOUS_LOCAL_NAMES.has(slugify(query));
+
+    if (bestLocal && bestLocal.score >= DIRECT_LOCAL_MATCH_SCORE && !isAmbiguousBare) {
       flyToPlace(bestLocal.place);
       return;
     }
 
     setStatus('Searching address...');
     let networkFailed = false;
-    try {
-      const remotePlaces = await geocodePhoton(query);
-      if (remotePlaces.length) {
-        flyToPlace(remotePlaces[0]);
-        return;
-      }
-    } catch (err) {
-      if (err?.name !== 'AbortError') {
-        networkFailed = true;
-        console.warn('Geocode lookup failed', err);
+    let rateLimited = false;
+    let scoredRemote = [];
+
+    if (query.length >= GEOCODE_MIN_CHARS) {
+      try {
+        const remotePlaces = await geocodePhoton(query);
+        if (gen !== searchGeneration) return;
+        scoredRemote = remotePlaces
+          .map((place) => ({ place, meta: scorePhotonResult(query, place) }))
+          .filter((entry) => entry.meta.score > 0)
+          .sort((a, b) => b.meta.score - a.meta.score);
+      } catch (err) {
+        if (gen !== searchGeneration) return;
+        if (err?.name !== 'AbortError') {
+          networkFailed = true;
+          if (err?.status === 429) rateLimited = true;
+          console.warn('Geocode lookup failed', err);
+        }
       }
     }
 
-    if (bestLocal && bestLocal.score >= FALLBACK_LOCAL_MATCH_SCORE) {
+    if (isAmbiguousBare && bestLocal) {
+      const baseQuery = slugify(query);
+      const distinctSameBase = scoredRemote
+        .map((e) => e.place)
+        .filter((p) => basePlaceName(p.name) === baseQuery && haversineMeters(bestLocal.place.center, p.center) > 50000);
+      if (distinctSameBase.length > 0) {
+        const choices = dedupeSuggestions([bestLocal], distinctSameBase, 3).map((e) => e.place);
+        showDidYouMean(choices, 'Multiple matches:');
+        setStatus('Select a location above.', { clearAfterMs: 3600 });
+        return;
+      }
       flyToPlace(bestLocal.place);
       return;
     }
 
-    if (networkFailed) {
+    const topRemote = scoredRemote.length ? scoredRemote[0] : null;
+    const localIsFuzzy = Boolean(bestLocal && bestLocal.score >= DID_YOU_MEAN_MIN_SCORE && bestLocal.score < DIRECT_LOCAL_MATCH_SCORE);
+
+    if (topRemote && !topRemote.meta.fuzzy && (!localIsFuzzy || topRemote.meta.isStreetAddress)) {
+      if (topRemote.meta.score >= 300) {
+        const baseTop = basePlaceName(topRemote.place.name);
+        const altSameBase = scoredRemote
+          .slice(1)
+          .map((e) => e.place)
+          .filter((p) => basePlaceName(p.name) === baseTop && haversineMeters(topRemote.place.center, p.center) > 50000);
+        if (altSameBase.length > 0) {
+          const choices = dedupeSuggestions([{ place: topRemote.place, score: topRemote.meta.score }], altSameBase, 3).map((e) => e.place);
+          showDidYouMean(choices, 'Multiple matches:');
+          setStatus('Select a location above.', { clearAfterMs: 3600 });
+          return;
+        }
+        flyToPlace(topRemote.place);
+        return;
+      }
+    }
+
+    const suggestionLocal = ranked.filter((e) => e.score >= DID_YOU_MEAN_MIN_SCORE).slice(0, 3);
+    const suggestionRemote = scoredRemote.map((e) => e.place).slice(0, 3);
+    const choices = dedupeSuggestions(suggestionLocal, suggestionRemote, 3).map((e) => e.place);
+
+    if (choices.length > 0) {
+      showDidYouMean(choices);
+      if (rateLimited) {
+        setStatus('Address search rate limit hit. Pick a suggestion above.', { clearAfterMs: 4200 });
+      } else if (networkFailed) {
+        setStatus('Address search is unavailable right now. Pick a suggestion above.', { clearAfterMs: 4200 });
+      } else {
+        setStatus('Choose a close match above.', { clearAfterMs: 3600 });
+      }
+      return;
+    }
+
+    if (rateLimited) {
+      setStatus('Address search rate limit hit. Try again shortly.', { clearAfterMs: 4200 });
+    } else if (networkFailed) {
       setStatus('Address search is unavailable right now. Try a major city or pan the map.', { clearAfterMs: 4200 });
     } else {
       setStatus('No matching location found. Try a city name or street address.', { clearAfterMs: 3600 });
     }
   }
 
+  function setLocateBusy(busy) {
+    LOCATE_ACTIVE = busy;
+    if (!LOCATE_BTN) return;
+    LOCATE_BTN.disabled = busy;
+    LOCATE_BTN.setAttribute('aria-busy', busy ? 'true' : 'false');
+    if (LOCATE_LABEL_DESKTOP) LOCATE_LABEL_DESKTOP.textContent = busy ? 'Locating...' : 'Current location';
+    if (LOCATE_LABEL_MOBILE) LOCATE_LABEL_MOBILE.textContent = busy ? 'Locating...' : 'Locate';
+  }
+
   async function locateOnce() {
+    if (LOCATE_ACTIVE) return;
     if (!navigator.geolocation) {
       setStatus('Geolocation is not supported in this browser.', { clearAfterMs: 3200 });
       return;
     }
 
+    setLocateBusy(true);
     try {
       if (navigator.permissions && navigator.permissions.query) {
         const state = await navigator.permissions.query({ name: 'geolocation' });
         if (state.state === 'denied') {
+          setLocateBusy(false);
           setStatus('Location permission is blocked. Enable access for this site in your browser settings.', { clearAfterMs: 4500 });
           return;
         }
@@ -1425,65 +2431,102 @@ out body;`;
     }
 
     setStatus('Requesting current location...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude, accuracy } = pos.coords;
-        LAST_USER_LOCATION = { lng: longitude, lat: latitude, accuracy };
-        updateUserLocationOverlay(longitude, latitude, accuracy);
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setLocateBusy(false);
+          const { latitude, longitude, accuracy } = pos.coords;
+          LAST_USER_LOCATION = { lng: longitude, lat: latitude, accuracy };
+          updateUserLocationOverlay(longitude, latitude, accuracy);
+          cancelPendingCells({ includeForced: true, abortActive: true });
 
-        const targetZoom = Math.min(Math.max(map.getZoom(), 15), map.getMaxZoom() - 0.2);
-        map.easeTo({
-          center: [longitude, latitude],
-          zoom: targetZoom,
-          duration: prefersReducedMotion() ? 0 : 700
-        });
-        queueCellsForBounds(compactBoundsAround([longitude, latitude]), {
-          prioritize: true,
-          force: true,
-          center: [longitude, latitude]
-        });
+          const targetZoom = Math.min(Math.max(map.getZoom(), 15), map.getMaxZoom() - 0.2);
+          map.easeTo({
+            center: [longitude, latitude],
+            zoom: targetZoom,
+            duration: prefersReducedMotion() ? 0 : 700
+          });
+          queueCellsForBounds(compactBoundsAround([longitude, latitude]), {
+            prioritize: true,
+            force: true,
+            center: [longitude, latitude]
+          });
 
-        const nearest = findNearestBin([longitude, latitude], ACTIVE_FILTER);
-        const accPart = Number.isFinite(accuracy) ? ` (±${Math.round(accuracy)} m)` : '';
-        if (nearest && nearest.distanceMeters <= 10000) {
-          const meta = CATEGORY_META[nearest.feature.properties?.__class] || CATEGORY_META.other;
-          setStatus(`Centered on your location${accPart}. Nearest ${meta.label.toLowerCase()}: ${formatDistance(nearest.distanceMeters)}.`, { clearAfterMs: 4500 });
-        } else {
-          setStatus(`Centered on your location${accPart}.`, { clearAfterMs: 3200 });
-        }
-      },
-      (err) => {
-        console.warn('Geolocation failed', err);
-        setStatus(describeGeolocationError(err), { clearAfterMs: 4500 });
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
-    );
+          const nearest = findNearestBin([longitude, latitude], ACTIVE_FILTER);
+          const accPart = Number.isFinite(accuracy) ? ` (±${formatAccuracy(accuracy, UNIT_SYSTEM)})` : '';
+          if (nearest && nearest.distanceMeters <= 10000) {
+            const meta = CATEGORY_META[nearest.feature.properties?.__class] || CATEGORY_META.other;
+            setStatus(`Centered on your location${accPart}. Nearest ${meta.label.toLowerCase()}: ${formatDistance(nearest.distanceMeters, UNIT_SYSTEM)}.`, { clearAfterMs: 4500 });
+          } else {
+            setStatus(`Centered on your location${accPart}.`, { clearAfterMs: 3200 });
+          }
+          if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
+        },
+        (err) => {
+          setLocateBusy(false);
+          console.warn('Geolocation failed', err);
+          setStatus(describeGeolocationError(err), { clearAfterMs: 4500 });
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+      );
+    } catch (err) {
+      setLocateBusy(false);
+      console.warn('Geolocation invocation failed', err);
+      setStatus('Unable to determine your location.', { clearAfterMs: 3600 });
+    }
   }
 
   FILTER_CHIPS.forEach((chip) => {
     chip.addEventListener('click', () => {
-      FILTER_CHIPS.forEach((c) => {
-        c.classList.remove('active');
-        c.setAttribute('aria-pressed', 'false');
-      });
-      chip.classList.add('active');
-      chip.setAttribute('aria-pressed', 'true');
-      ACTIVE_FILTER = chip.dataset.filter || 'all';
-      const count = applyFilterToSource(ACTIVE_FILTER);
-      const meta = CATEGORY_META[ACTIVE_FILTER];
-      if (!ALL_FEATURES.length) {
-        setStatus(FETCH_ACTIVE ? 'Loading bins...' : 'Zoom in or search a city to load bins.', { clearAfterMs: 2500 });
-        return;
-      }
-      if (ACTIVE_FILTER === 'all') {
-        setStatus(`Showing ${count} cached location${count === 1 ? '' : 's'}.`, { clearAfterMs: 2200 });
-      } else if (meta) {
-        const label = count === 1 ? meta.label.toLowerCase() : (meta.plural || `${meta.label.toLowerCase()}s`);
-        setStatus(`Showing ${count} cached ${label}.`, { clearAfterMs: 2200 });
-      } else {
-        setStatus(`Showing ${count} cached locations.`, { clearAfterMs: 2200 });
-      }
+      setActiveFilter(chip.dataset.filter || 'all');
     });
+  });
+
+  if (NEAREST_TOGGLE) {
+    NEAREST_TOGGLE.addEventListener('click', () => {
+      setNearestOpen(NEAREST_PANEL.hidden);
+    });
+  }
+  if (NEAREST_CLOSE_BTN) {
+    NEAREST_CLOSE_BTN.addEventListener('click', () => {
+      setNearestOpen(false, { returnFocus: true });
+    });
+  }
+
+  if (SETTINGS_BTN && SETTINGS_PANEL) {
+    SETTINGS_BTN.addEventListener('click', () => {
+      setSettingsOpen(SETTINGS_PANEL.hidden);
+    });
+  }
+  UNIT_BTNS.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyUnitSystem(btn.dataset.unit, { persist: true, announce: true });
+    });
+  });
+  if (CLEAR_CACHE_BTN && CLEAR_CACHE_CONFIRM) {
+    CLEAR_CACHE_BTN.addEventListener('click', () => {
+      CLEAR_CACHE_BTN.hidden = true;
+      CLEAR_CACHE_CONFIRM.hidden = false;
+      setSettingsStatus('');
+      if (CANCEL_CLEAR_CACHE_BTN) CANCEL_CLEAR_CACHE_BTN.focus();
+    });
+  }
+  if (CANCEL_CLEAR_CACHE_BTN && CLEAR_CACHE_CONFIRM && CLEAR_CACHE_BTN) {
+    CANCEL_CLEAR_CACHE_BTN.addEventListener('click', () => {
+      CLEAR_CACHE_CONFIRM.hidden = true;
+      CLEAR_CACHE_BTN.hidden = false;
+      CLEAR_CACHE_BTN.focus();
+    });
+  }
+  if (CONFIRM_CLEAR_CACHE_BTN) {
+    CONFIRM_CLEAR_CACHE_BTN.addEventListener('click', clearCachedData);
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!SETTINGS_PANEL || SETTINGS_PANEL.hidden || !SETTINGS_BTN) return;
+    if (!SETTINGS_PANEL.contains(e.target) && !SETTINGS_BTN.contains(e.target)) {
+      setSettingsOpen(false);
+    }
   });
 
   SEARCH_FORM.addEventListener('submit', (e) => {
@@ -1533,19 +2576,85 @@ out body;`;
     }
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (CURRENT_SUGGESTIONS.length) {
+        hideSuggestions();
+        return;
+      }
+      if (SETTINGS_PANEL && !SETTINGS_PANEL.hidden) {
+        const wasInside = SETTINGS_PANEL.contains(document.activeElement);
+        setSettingsOpen(false, { returnFocus: wasInside });
+        return;
+      }
+      if (activePopup && activePopup.isOpen && activePopup.isOpen()) {
+        activePopup.remove();
+        activePopupFeature = null;
+        return;
+      }
+      if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
+        const wasInside = NEAREST_PANEL.contains(document.activeElement);
+        setNearestOpen(false, { returnFocus: wasInside });
+        return;
+      }
+      if (DID_YOU_MEAN_EL && !DID_YOU_MEAN_EL.hidden) {
+        hideDidYouMean();
+      }
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey) return;
+    const target = e.target;
+    const isTypingTarget = target && (
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable
+    );
+    if (isTypingTarget) return;
+
+    if (e.key === '/' && !e.altKey) {
+      e.preventDefault();
+      SEARCH_INPUT.focus();
+      SEARCH_INPUT.select();
+      return;
+    }
+    if (e.altKey && !e.shiftKey && (e.code === 'KeyL' || String(e.key || '').toLowerCase() === 'l')) {
+      e.preventDefault();
+      locateOnce();
+    }
+  });
+
   LOCATE_BTN.addEventListener('click', locateOnce);
 
   map.on('load', () => {
     addSourcesAndLayers();
     restoreCache();
     applyFilterToSource(ACTIVE_FILTER);
+    updateFilterCounts();
     queueCellsForBounds(map.getBounds(), { prioritize: true });
     if (!ALL_FEATURES.length) {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
     }
     map.on('moveend', () => {
+      const bounds = getViewportBoundsObj();
+      if (bounds) {
+        const keepBounds = [
+          bounds.west - FETCH_GRID_SIZE_DEG,
+          bounds.south - FETCH_GRID_SIZE_DEG,
+          bounds.east + FETCH_GRID_SIZE_DEG,
+          bounds.north + FETCH_GRID_SIZE_DEG
+        ];
+        if (activeCell && !activeCell.force && !bboxesIntersect(activeCell.bbox, keepBounds)) {
+          cancelPendingCells({ includeForced: false, abortActive: true });
+        }
+      }
       queueCellsForBounds(map.getBounds(), { prioritize: true });
       processFetchQueue();
+      updateFilterCounts();
+      if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
+        renderNearestPanel();
+      }
     });
   });
 }

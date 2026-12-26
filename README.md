@@ -23,18 +23,26 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 
 1. Load the site in your browser.
 2. Search for a city or address, tap **Current location**, or zoom in (`>= 11`) to trigger live bin fetching.
-3. Toggle the category buttons to filter waste baskets, recycling containers, waste disposal bins, or bag dispensers.
+3. Toggle the category chips (with visible viewport counts) or open **Nearest bins** to jump to the closest matching bins with directions links.
+4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and map tiles.
+
+### Keyboard Shortcuts (Desktop)
+
+- `/`: Focus the search field.
+- `Alt+L`: Center on your current location.
+- `Esc`: Close autocomplete, settings, popup, nearest bins drawer, or suggestions.
 
 ---
 
 ## How It Works
 
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
-- **Dynamic data fetch**: At zoom level `>= 11`, the app queries the Overpass API for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts and exponential backoff on rate limits or server errors).
-- **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers.
-- **Search**: Instant local presets for major U.S. cities plus debounced keyless address geocoding via Photon (`photon.komoot.io`). Unrelated queries never fall back to arbitrary cities.
+- **Dynamic data fetch**: At zoom level `>= 11`, the app queries the Overpass API for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, cancellation on new searches or far pans, and exponential backoff on rate limits or server errors).
+- **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
+- **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit.
+- **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
 - **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
-- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
+- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
 
 ---
 
@@ -45,15 +53,16 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 - `LOCAL_PLACES`: Autocomplete presets (city name, tokens, coordinates, zoom).
 - `CATEGORY_META`: Marker colors and labels (mirrored in `styles.css`).
 - `CACHE_MAX_AGE_MS`: Per-cell `localStorage` cache lifetime (default 7 days).
+- `LS_PREFS_KEY`: Saved unit preference (`imperial` or `metric`).
 
 ---
 
 ## Privacy & Security
 
-- Geolocation runs only when the user clicks **Current location**.
+- Geolocation runs only when the user clicks **Current location** (or presses `Alt+L`).
 - Centering the map via search or geolocation requests map tiles from OpenStreetMap and bin data from Overpass for the visible region.
 - Address searches sent after typing (`>= 3` characters) or submitting go directly to Photon (`photon.komoot.io`).
-- Cached bin data lives in `localStorage` (with per-cell expiration) and app/tile caches live in the browser's Cache Storage. Clear browser site data to remove both.
+- Cached bin data and preferences live in `localStorage` (with per-cell expiration), and app/tile caches live in Cache Storage. Use **Settings → Clear cached data** (or clear browser site data) to remove cached bins and tiles.
 - A Content Security Policy meta tag restricts external script, style, image, font, and connection origins while keeping standard `Referrer-Policy: strict-origin-when-cross-origin` for OpenStreetMap tile compliance.
 
 ---
