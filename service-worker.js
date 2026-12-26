@@ -1,6 +1,6 @@
-/* global self, caches, fetch */
-const CACHE_NAME = 'tcnm-shell-v3';
-const RUNTIME_CACHE = 'tcnm-runtime-v2';
+/* global self, caches, fetch, Response */
+const CACHE_NAME = 'tcnm-shell-v4';
+const RUNTIME_CACHE = 'tcnm-runtime-v3';
 const MAX_RUNTIME_ENTRIES = 180;
 const GEOCODER_HOST = 'photon.komoot.io';
 
@@ -16,7 +16,21 @@ const APP_SHELL = [
   './icons/icon-512.png'
 ];
 
+const EXTERNAL_PRECACHE = [
+  'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css',
+  'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js'
+];
+const EXTERNAL_PRECACHE_SET = new Set(EXTERNAL_PRECACHE);
+
 const NETWORK_FIRST_EXT = /\.(?:html|js|css|json)$/i;
+
+function offlineResponse() {
+  return new Response('Offline', {
+    status: 503,
+    statusText: 'Offline',
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+  });
+}
 
 async function trimCache(cacheName, maxEntries) {
   const cache = await caches.open(cacheName);
@@ -30,10 +44,31 @@ function isCacheableResponse(response) {
   return Boolean(response && response.ok && response.type !== 'opaque' && response.type !== 'error');
 }
 
+async function findCached(request) {
+  const direct = await caches.match(request, { ignoreVary: true });
+  if (direct) return direct;
+  if (typeof request !== 'string' && request.url) {
+    return caches.match(request.url, { ignoreVary: true });
+  }
+  return undefined;
+}
+
+async function cacheExternalAsset(cache, url) {
+  try {
+    const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
+    if (isCacheableResponse(resp)) {
+      await cache.put(url, resp.clone());
+    }
+  } catch {
+    // Allow install to succeed even if the CDN is unreachable.
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
     await cache.addAll(APP_SHELL);
+    await Promise.all(EXTERNAL_PRECACHE.map((url) => cacheExternalAsset(cache, url)));
     self.skipWaiting();
   })());
 });
@@ -84,36 +119,63 @@ self.addEventListener('fetch', (event) => {
           }
           return fresh;
         } catch {
-          const cached = await caches.match(request);
+          const cached = await findCached(request);
           if (cached) return cached;
           if (request.mode === 'navigate') {
             const fallback = await caches.match('./index.html');
             if (fallback) return fallback;
           }
-          throw new Error('Offline and no cached asset available');
+          return offlineResponse();
         }
       })());
       return;
     }
 
     event.respondWith((async () => {
-      const cached = await caches.match(request);
+      const cached = await findCached(request);
       if (cached) return cached;
-      const fresh = await fetch(request);
-      if (isCacheableResponse(fresh)) {
-        try {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put(request, fresh.clone());
-        } catch {
-          // Storage quota or restriction; still return fresh response.
+      try {
+        const fresh = await fetch(request);
+        if (isCacheableResponse(fresh)) {
+          try {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(request, fresh.clone());
+          } catch {
+            // Storage quota or restriction; still return fresh response.
+          }
         }
+        return fresh;
+      } catch {
+        return offlineResponse();
       }
-      return fresh;
     })());
     return;
   }
 
-  // Cross-origin GET (tiles, MapLibre assets, glyphs): respect HTTP cache headers, fall back to cached copy offline.
+  // Pinned MapLibre assets: cache-first in shell cache so tile eviction never drops them.
+  if (EXTERNAL_PRECACHE_SET.has(url.href)) {
+    event.respondWith((async () => {
+      const cached = await findCached(request);
+      if (cached) return cached;
+      try {
+        const fresh = await fetch(url.href, { mode: 'cors', credentials: 'omit' });
+        if (isCacheableResponse(fresh)) {
+          try {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(url.href, fresh.clone());
+          } catch {
+            // Storage quota or restriction; still return fresh response.
+          }
+        }
+        return fresh;
+      } catch {
+        return offlineResponse();
+      }
+    })());
+    return;
+  }
+
+  // Other cross-origin GETs (tiles, etc.): respect HTTP cache headers, fall back to cache or 503 offline.
   event.respondWith((async () => {
     try {
       const fresh = await fetch(request);
@@ -127,10 +189,10 @@ self.addEventListener('fetch', (event) => {
         }
       }
       return fresh;
-    } catch (err) {
-      const cached = await caches.match(request);
+    } catch {
+      const cached = await findCached(request);
       if (cached) return cached;
-      throw err;
+      return offlineResponse();
     }
   })());
 });

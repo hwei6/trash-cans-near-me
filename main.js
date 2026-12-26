@@ -428,6 +428,32 @@ function prefersReducedMotion() {
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+function renderClusterLabelImage(label) {
+  if (typeof document === 'undefined') return null;
+  const text = String(label || '');
+  if (!text) return null;
+  const scale = 2;
+  const font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  const canvas = document.createElement('canvas');
+  const measureCtx = canvas.getContext('2d');
+  if (!measureCtx) return null;
+  measureCtx.font = font;
+  const logicalWidth = Math.max(24, Math.ceil(measureCtx.measureText(text).width) + 8);
+  const logicalHeight = 20;
+  canvas.width = logicalWidth * scale;
+  canvas.height = logicalHeight * scale;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.scale(scale, scale);
+  ctx.font = font;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(text, logicalWidth / 2, logicalHeight / 2 + 0.5);
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return { width: imageData.width, height: imageData.height, data: imageData.data };
+}
+
 function initApp() {
   const STATUS = document.getElementById('status');
   const OFFLINE_BANNER = document.getElementById('offlineBanner');
@@ -505,7 +531,6 @@ function initApp() {
 
   const MAP_STYLE = {
     version: 8,
-    glyphs: 'https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf',
     sources: {
       osm: {
         type: 'raster',
@@ -534,7 +559,8 @@ function initApp() {
       center: [-98.5795, 39.8283],
       zoom: 4.4,
       maxZoom: 19,
-      minZoom: 3
+      minZoom: 3,
+      attributionControl: false
     });
   } catch (err) {
     console.warn('Map initialization failed', err);
@@ -544,9 +570,18 @@ function initApp() {
   }
 
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
-  map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+  map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-right');
   map.addControl(new maplibregl.FullscreenControl(), 'top-right');
   map.addControl(new maplibregl.ScaleControl({ unit: 'imperial', maxWidth: 150 }), 'top-left');
+
+  map.on('styleimagemissing', (e) => {
+    const prefix = 'cluster-count:';
+    if (!e?.id || !e.id.startsWith(prefix) || map.hasImage(e.id)) return;
+    const image = renderClusterLabelImage(e.id.slice(prefix.length));
+    if (image) {
+      map.addImage(e.id, image, { pixelRatio: 2 });
+    }
+  });
 
   map.on('error', (e) => {
     console.warn('Map error', e?.error || e);
@@ -1002,12 +1037,9 @@ out body;`;
       source: 'bins',
       filter: ['has', 'point_count'],
       layout: {
-        'text-field': ['get', 'point_count_abbreviated'],
-        'text-font': ['Open Sans Regular'],
-        'text-size': 12
-      },
-      paint: {
-        'text-color': '#ffffff'
+        'icon-image': ['concat', 'cluster-count:', ['get', 'point_count_abbreviated']],
+        'icon-allow-overlap': true,
+        'icon-ignore-placement': true
       }
     });
 
