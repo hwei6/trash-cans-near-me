@@ -75,8 +75,12 @@ self.addEventListener('fetch', (event) => {
         try {
           const fresh = await fetch(request);
           if (isCacheableResponse(fresh)) {
-            const cache = await caches.open(CACHE_NAME);
-            cache.put(request, fresh.clone());
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(request, fresh.clone());
+            } catch {
+              // Storage quota or restriction; still return fresh response.
+            }
           }
           return fresh;
         } catch {
@@ -97,8 +101,12 @@ self.addEventListener('fetch', (event) => {
       if (cached) return cached;
       const fresh = await fetch(request);
       if (isCacheableResponse(fresh)) {
-        const cache = await caches.open(CACHE_NAME);
-        cache.put(request, fresh.clone());
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put(request, fresh.clone());
+        } catch {
+          // Storage quota or restriction; still return fresh response.
+        }
       }
       return fresh;
     })());
@@ -110,9 +118,13 @@ self.addEventListener('fetch', (event) => {
     try {
       const fresh = await fetch(request);
       if (isCacheableResponse(fresh)) {
-        const cache = await caches.open(RUNTIME_CACHE);
-        await cache.put(request, fresh.clone());
-        await trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
+        try {
+          const cache = await caches.open(RUNTIME_CACHE);
+          await cache.put(request, fresh.clone());
+          await trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
+        } catch {
+          // Storage quota or restriction; still return fresh response.
+        }
       }
       return fresh;
     } catch (err) {

@@ -34,11 +34,11 @@ const DIRECT_LOCAL_MATCH_SCORE = 390;
 const FALLBACK_LOCAL_MATCH_SCORE = 300;
 
 export const CATEGORY_META = {
-  trash: { label: 'Waste basket', color: '#16a34a' },
-  recycling: { label: 'Recycling', color: '#2563eb' },
-  waste_disposal: { label: 'Waste disposal', color: '#7c3aed' },
-  bag: { label: 'Bag dispenser', color: '#db2777' },
-  other: { label: 'Other waste-related', color: '#475569' }
+  trash: { label: 'Waste basket', plural: 'waste baskets', color: '#16a34a' },
+  recycling: { label: 'Recycling', plural: 'recycling bins', color: '#2563eb' },
+  waste_disposal: { label: 'Waste disposal', plural: 'waste disposal bins', color: '#7c3aed' },
+  bag: { label: 'Bag dispenser', plural: 'bag dispensers', color: '#db2777' },
+  other: { label: 'Other waste-related', plural: 'other waste locations', color: '#475569' }
 };
 
 const CATEGORY_COLOR_EXPRESSION = (() => {
@@ -783,8 +783,12 @@ function initApp() {
         saveCache();
         setStatus('No new bins found in this area.', { clearAfterMs: 2200 });
       }
-      if (LAST_USER_LOCATION) {
-        announceNearestBinIfClose();
+      if (LAST_USER_LOCATION && added > 0) {
+        const [w, s, e, n] = cell.bbox;
+        if (LAST_USER_LOCATION.lng >= w && LAST_USER_LOCATION.lng <= e &&
+            LAST_USER_LOCATION.lat >= s && LAST_USER_LOCATION.lat <= n) {
+          announceNearestBinIfClose();
+        }
       }
     } catch (err) {
       console.warn('Cell fetch failed', err);
@@ -799,7 +803,6 @@ function initApp() {
         ? `Overpass rate limit hit. Pausing retries for ${secs}s.`
         : `Overpass fetch failed. Retry available in ${secs}s.`;
       setStatus(msg, { clearAfterMs: Math.min(8000, delayMs + 1000) });
-      FETCH_ACTIVE = false;
       return;
     } finally {
       FETCH_ACTIVE = false;
@@ -1193,7 +1196,11 @@ out body;`;
 
     const controller = new AbortController();
     GEOCODE_ABORT = controller;
-    const timeoutId = setTimeout(() => controller.abort(), GEOCODE_TIMEOUT_MS);
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, GEOCODE_TIMEOUT_MS);
 
     const params = new URLSearchParams({
       q: trimmed,
@@ -1211,6 +1218,13 @@ out body;`;
         signal: controller.signal,
         headers: { Accept: 'application/json' }
       });
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error('Geocoder request timed out');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       clearTimeout(timeoutId);
       if (GEOCODE_ABORT === controller) GEOCODE_ABORT = null;
@@ -1432,7 +1446,8 @@ out body;`;
       if (ACTIVE_FILTER === 'all') {
         setStatus(`Showing ${count} cached location${count === 1 ? '' : 's'}.`, { clearAfterMs: 2200 });
       } else if (meta) {
-        setStatus(`Showing ${count} cached ${meta.label.toLowerCase()}${count === 1 ? '' : 's'}.`, { clearAfterMs: 2200 });
+        const label = count === 1 ? meta.label.toLowerCase() : (meta.plural || `${meta.label.toLowerCase()}s`);
+        setStatus(`Showing ${count} cached ${label}.`, { clearAfterMs: 2200 });
       } else {
         setStatus(`Showing ${count} cached locations.`, { clearAfterMs: 2200 });
       }
