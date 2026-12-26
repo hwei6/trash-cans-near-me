@@ -1,75 +1,68 @@
 # Trash Cans Near Me (Client-only PWA)
 
-Trash Cans Near Me is a free, privacy-preserving **Progressive Web App** that helps residents and visitors locate public waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers anywhere in the United States.
+Trash Cans Near Me is a free, privacy-preserving **Progressive Web App** that helps residents and visitors locate public waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers.
 
-- **Client-only**: No servers, accounts, telemetry, or third-party analytics.
-- **Data sources**: OpenStreetMap (via Overpass API) plus optional municipal datasets (Boston Big Belly sample included).
-- **Installable**: Works great on phones, tablets, and desktops as a PWA.
-- **Accessible**: Keyboard navigation, ARIA labeling, and high-contrast markers.
+- **Client-only**: No backend servers, accounts, telemetry, or analytics.
+- **Data sources**: OpenStreetMap (via Overpass API) and Photon geocoding.
+- **Installable**: Works on phones, tablets, and desktops as a PWA.
+- **Accessible**: Keyboard navigation, semantic landmarks, ARIA labeling, and high-contrast clusters.
+
+---
+
+## Local Development
+
+```bash
+npm run serve
+```
+
+Runs `python3 -m http.server 5173` with no npm dependencies required.
 
 ---
 
 ## Usage
 
-1. Load the published site in your browser.
-2. Zoom in to city or neighborhood level (>= 9) to trigger live bin fetching.
-3. Toggle the category chips or press **Current location** to focus on your position.
+1. Load the site in your browser.
+2. Search for a city or address, tap **Current location**, or zoom in (`>= 11`) to trigger live bin fetching.
+3. Toggle the category buttons to filter waste baskets, recycling containers, waste disposal bins, or bag dispensers.
 
 ---
 
 ## How It Works
 
-- **Map engine**: MapLibre GL JS rendering OpenStreetMap tiles (high detail, no API keys needed).
-- **Dynamic data fetch**: When you zoom in (>= 9) the app automatically queries the Overpass API for the visible half-degree tiles (approx. 55 km square) and caches results locally.
-- **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Filters and legend colors mirror these categories.
-- **Supplemental data**: An optional City of Boston Big Belly sample is bundled for offline testing; you can swap in another GeoJSON feed if CORS permits.
-- **Search**: Smart autocomplete for major U.S. cities plus fuzzy matching and a free geocoder fallback for specific addresses.
-- **Offline-first**: The service worker caches the app shell, remote tiles, and previously fetched bin data so the experience degrades gracefully offline.
+- **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
+- **Dynamic data fetch**: At zoom level `>= 11`, the app queries the Overpass API for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts and exponential backoff on rate limits or server errors).
+- **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers.
+- **Search**: Instant local presets for major U.S. cities plus debounced keyless address geocoding via Photon (`photon.komoot.io`). Unrelated queries never fall back to arbitrary cities.
+- **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
+- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
 
 ---
 
-## Configuration Highlights (`main.js`)
+## Configuration (`main.js`)
 
-- `FETCH_GRID_SIZE_DEG`: Adjust the Overpass query grid (default 0.5 deg).
-- `MIN_FETCH_ZOOM`: Minimum zoom required before issuing new Overpass requests.
-- `LOCAL_PLACES`: Add or tweak autocomplete presets (city name, tokens, zoom, etc.).
-- `BIGBELLY_REMOTE`: Optional municipal dataset URL if a CORS-friendly source is available; otherwise the bundled sample is used.
-- Marker colors and category labels live in the `CATEGORY_META` map.
+- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.2°`).
+- `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `11`).
+- `LOCAL_PLACES`: Autocomplete presets (city name, tokens, coordinates, zoom).
+- `CATEGORY_META`: Marker colors and labels (mirrored in `styles.css`).
+- `CACHE_MAX_AGE_MS`: Per-cell `localStorage` cache lifetime (default 7 days).
 
 ---
 
 ## Privacy & Security
 
-- Geolocation runs only when the user taps **Current location**.
-- No logs or analytics are sent anywhere; all processing happens in the browser.
-- Cached data lives in `localStorage` and the service worker caches. Users can clear it via browser storage settings.
-- Adopt a stricter Content Security Policy if you further restrict external origins.
+- Geolocation runs only when the user clicks **Current location**.
+- Centering the map via search or geolocation requests map tiles from OpenStreetMap and bin data from Overpass for the visible region.
+- Address searches sent after typing (`>= 3` characters) or submitting go directly to Photon (`photon.komoot.io`).
+- Cached bin data lives in `localStorage` (with per-cell expiration) and app/tile caches live in the browser's Cache Storage. Clear browser site data to remove both.
+- A Content Security Policy meta tag restricts external script, style, image, font, and connection origins while keeping standard `Referrer-Policy: strict-origin-when-cross-origin` for OpenStreetMap tile compliance.
 
 ---
 
 ## Data Attribution & Licenses
 
-- Copyright OpenStreetMap contributors (Open Database License).
-- Basemap tiles (c) OpenStreetMap contributors.
-- City of Boston Big Belly sample (terms per Analyze Boston).
-- Map rendering copyright MapLibre GL JS.
-
----
-
-## Acceptance Checklist
-
-- Initial load under ~2 MB (excluding map tiles).
-- Smooth pan/zoom, clusters expand quickly, and filters respond instantly.
-- Works in airplane mode with cached bins and a clear offline banner.
-- Geolocation denial handled gracefully; search and manual navigation still work.
-- A11y: All interactive elements are focusable with descriptive labels.
-
----
-
-## Tips & Notes
-
-- Overpass has global rate limits. The app throttles requests by tile and queues them one at a time to stay friendly. If Overpass responds with 429/5xx, the UI notifies the user and retries on the next pan/zoom.
-- Encourage coverage improvements by contributing to OpenStreetMap; the popup links to editing guidance.
+- Data & basemap: [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) (ODbL).
+- Geocoding: [Photon](https://photon.komoot.io/).
+- Map rendering: MapLibre GL JS.
 
 ---
 
@@ -78,4 +71,4 @@ Trash Cans Near Me is a free, privacy-preserving **Progressive Web App** that he
 - Maintained by hwei6
 - MapLibre GL JS
 - OpenStreetMap & contributors
-- Analyze Boston (City of Boston Big Belly sample)
+- Photon geocoding
