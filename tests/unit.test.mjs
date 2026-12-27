@@ -239,3 +239,36 @@ test('extractTrailingStateCode ignores street suffixes and directional tokens', 
   assert.equal(isPhotonResultRelevant('123 Main Ct', maCourt), true);
   assert.equal(isPhotonResultRelevant('1600 Pennsylvania Ave NE', dcAveNe), true);
 });
+
+test('street-address scoring strips unit designators and following identifiers', () => {
+  const building = {
+    name: '123 Main St',
+    streetLine: '123 Main St',
+    subtitle: 'Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    countrycode: 'us',
+    postcode: '02108'
+  };
+  const queries = [
+    '123 Main St Apt 12',
+    '123 Main St, Apt. #12B, Boston, MA',
+    '123 Main St Suite 400',
+    '123 Main St Ste 2B',
+    '123 Main St Unit B',
+    '123 Main St Bldg 3 Apt 12',
+    '123 Main St Fl 2',
+    '123 Main St Floor 5',
+    '123 Main St #4',
+    '123 Main St, # 4B, Boston, MA',
+    '123 Main St Apt 12-A'
+  ];
+  for (const query of queries) {
+    const scored = scorePhotonResult(query, building);
+    assert.equal(scored.isStreetAddress, true, `Expected street address match for '${query}'`);
+    assert.equal(scored.exact, true, `Expected exact match for '${query}'`);
+    assert.equal(isPhotonResultRelevant(query, building), true, `Expected relevance for '${query}'`);
+  }
+
+  // Ensure a different street is still rejected even when a unit identifier is present.
+  assert.equal(isPhotonResultRelevant('123 Oak St Apt 12', building), false);
+});

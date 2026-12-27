@@ -74,8 +74,11 @@ const ADDRESS_STOPWORDS = new Set([
   'dr', 'drive', 'ln', 'lane', 'ct', 'court', 'pl', 'place', 'way',
   'pkwy', 'parkway', 'cir', 'circle', 'sq', 'square', 'n', 's', 'e', 'w',
   'north', 'south', 'east', 'west', 'ne', 'nw', 'se', 'sw',
-  'apt', 'suite', 'ste', 'unit', 'us', 'usa', 'united', 'states', 'of', 'the'
+  'apt', 'suite', 'ste', 'unit', 'bldg', 'fl', 'floor',
+  'us', 'usa', 'united', 'states', 'of', 'the'
 ]);
+
+const UNIT_DESIGNATOR_RE = /(?:^|[\s,])(?:#\s*[a-z0-9-]+|(?:apt|suite|ste|unit|bldg|fl|floor)\.?\s*(?:#\s*)?[a-z0-9-]+)(?=$|[\s,])/gi;
 
 const CATEGORY_DOT_CLASS = {
   trash: 'trash',
@@ -495,7 +498,9 @@ export function scorePhotonResult(query, place) {
   if (isStreetAddress) {
     const houseNum = qWords[0];
     const hasHouseNum = haystackWords.includes(houseNum);
-    const streetWords = qWords.slice(1).filter((w) => w.length >= 2 && !ADDRESS_STOPWORDS.has(w));
+    const streetWords = normalizeWords(trimmed.replace(UNIT_DESIGNATOR_RE, ' '))
+      .slice(1)
+      .filter((w) => w.length >= 2 && !ADDRESS_STOPWORDS.has(w));
     if (!streetWords.length) return empty;
     let matched = 0;
     let usedFuzzy = false;
