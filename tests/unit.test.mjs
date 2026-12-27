@@ -25,7 +25,12 @@ import {
   shouldShowGeoLink,
   buildWalkingDirectionsUrl,
   bboxesIntersect,
-  extractTrailingStateCode
+  extractTrailingStateCode,
+  createQueueState,
+  cancelQueuedCells,
+  enqueueCellEntries,
+  beginActiveCell,
+  settleActiveCell
 } from '../main.js';
 
 test('classification, deduplication, and escaping', () => {
@@ -260,7 +265,8 @@ test('street-address scoring strips unit designators and following identifiers',
     '123 Main St Floor 5',
     '123 Main St #4',
     '123 Main St, # 4B, Boston, MA',
-    '123 Main St Apt 12-A'
+    '123 Main St Apt 12-A',
+    '123 Main St Unit CA'
   ];
   for (const query of queries) {
     const scored = scorePhotonResult(query, building);
@@ -269,6 +275,105 @@ test('street-address scoring strips unit designators and following identifiers',
     assert.equal(isPhotonResultRelevant(query, building), true, `Expected relevance for '${query}'`);
   }
 
-  // Ensure a different street is still rejected even when a unit identifier is present.
+  // Ensure explicit mismatched states and different streets remain rejected.
+  assert.equal(isPhotonResultRelevant('123 Main St Apt 12, CA', building), false);
   assert.equal(isPhotonResultRelevant('123 Oak St Apt 12', building), false);
+});
+
+test('queue coordinator handles repeat searches, rapid re-queue, bounds filtering, and generation bumps', () => {
+  const boston = { id: 'bos:0', bbox: [-71.1, 42.3, -71.0, 42.4] };
+  const bostonAdj = { id: 'bos:1', bbox: [-71.0, 42.3, -70.9, 42.4] };
+  const seattle = { id: 'sea:0', bbox: [-122.4, 47.55, -122.3, 47.65] };
+
+  // Repeat search in the same area keeps the active fetch and avoids duplicate enqueue.
+  const state = createQueueState();
+  const c1 = new AbortController();
+  assert.equal(enqueueCellEntries(state, [boston, bostonAdj], { prioritize: true, force: false }), 2);
+  const first = state.queue.shift();
+  const tok1 = beginActiveCell(state, first, c1);
+  assert.equal(tok1.id, 'bos:0');
+  assert.equal(tok1.force, false);
+
+  const repeatRes = cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['bos:0', 'bos:1'])
+  });
+  assert.deepEqual(repeatRes, { keptActive: true, abortedActive: false });
+  assert.equal(c1.signal.aborted, false);
+  assert.equal(tok1.force, true);
+  assert.equal(state.activeToken, tok1);
+  assert.equal(state.requestedCells.has('bos:0'), true);
+  assert.equal(enqueueCellEntries(state, [boston, bostonAdj], { prioritize: true, force: true }), 1);
+  assert.equal(state.queue.length, 1);
+  assert.equal(state.queue[0].id, 'bos:1');
+
+  // Rapid Boston -> Seattle -> Boston before tok1 settles never drops replacement bos:0.
+  const c2 = new AbortController();
+  const seaRes = cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['sea:0'])
+  });
+  assert.deepEqual(seaRes, { keptActive: false, abortedActive: true });
+  assert.equal(c1.signal.aborted, true);
+  assert.equal(tok1.aborted, true);
+  assert.equal(state.requestedCells.has('bos:0'), false);
+  assert.equal(state.activeToken, null);
+  assert.equal(enqueueCellEntries(state, [seattle], { prioritize: true, force: true }), 1);
+  const tok2 = beginActiveCell(state, state.queue.shift(), c2);
+
+  const c3 = new AbortController();
+  cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['bos:0'])
+  });
+  assert.equal(c2.signal.aborted, true);
+  assert.equal(enqueueCellEntries(state, [boston], { prioritize: true, force: true }), 1);
+  const tok3 = beginActiveCell(state, state.queue.shift(), c3);
+
+  assert.equal(settleActiveCell(state, tok1), false);
+  assert.equal(settleActiveCell(state, tok2), false);
+  assert.equal(state.activeToken, tok3);
+  assert.equal(state.requestedCells.has('bos:0'), true);
+  assert.equal(c3.signal.aborted, false);
+
+  assert.equal(settleActiveCell(state, tok3), true);
+  assert.equal(state.activeToken, null);
+  assert.equal(state.requestedCells.has('bos:0'), false);
+
+  // moveend with includeForced: false keeps forced fetches outside keepBounds,
+  // keeps non-forced fetches intersecting keepBounds, and aborts non-forced fetches outside keepBounds.
+  const forcedState = createQueueState();
+  const fc = new AbortController();
+  enqueueCellEntries(forcedState, [boston], { prioritize: true, force: true });
+  beginActiveCell(forcedState, forcedState.queue.shift(), fc);
+  cancelQueuedCells(forcedState, { includeForced: false, keepBounds: seattle.bbox });
+  assert.equal(fc.signal.aborted, false);
+  assert.ok(forcedState.activeToken);
+
+  const panState = createQueueState();
+  const pc = new AbortController();
+  enqueueCellEntries(panState, [boston], { prioritize: true, force: false });
+  beginActiveCell(panState, panState.queue.shift(), pc);
+  cancelQueuedCells(panState, { includeForced: false, keepBounds: { west: -71.05, south: 42.32, east: -70.95, north: 42.38 } });
+  assert.equal(pc.signal.aborted, false);
+  cancelQueuedCells(panState, { includeForced: false, keepBounds: seattle.bbox });
+  assert.equal(pc.signal.aborted, true);
+  assert.equal(panState.activeToken, null);
+
+  // Generation bump on cache clear prevents stale token settlement from mutating replacement state.
+  const clearState = createQueueState();
+  const oldCtrl = new AbortController();
+  enqueueCellEntries(clearState, [boston], { prioritize: true, force: true });
+  const oldTok = beginActiveCell(clearState, clearState.queue.shift(), oldCtrl);
+  clearState.generation += 1;
+  cancelQueuedCells(clearState, { includeForced: true, abortActive: true });
+  assert.equal(oldCtrl.signal.aborted, true);
+  enqueueCellEntries(clearState, [boston], { prioritize: true, force: true });
+  const newTok = beginActiveCell(clearState, clearState.queue.shift(), new AbortController());
+  assert.equal(settleActiveCell(clearState, oldTok), false);
+  assert.equal(clearState.activeToken, newTok);
+  assert.equal(clearState.requestedCells.has('bos:0'), true);
 });
