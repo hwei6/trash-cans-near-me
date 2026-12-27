@@ -23,7 +23,9 @@ import {
   filterAndSortNearest,
   isExpectedNetworkNoise,
   shouldShowGeoLink,
-  buildWalkingDirectionsUrl
+  buildWalkingDirectionsUrl,
+  bboxesIntersect,
+  extractTrailingStateCode
 } from '../main.js';
 
 test('classification, deduplication, and escaping', () => {
@@ -208,4 +210,32 @@ test('viewport counts, nearest sorting, offline noise, and geo link detection', 
     buildWalkingDirectionsUrl('42.36&x=1', '-71.05'),
     'https://www.google.com/maps/dir/?api=1&destination=42.36%26x%3D1,-71.05&travelmode=walking'
   );
+});
+
+test('bboxesIntersect accepts array and object bounds shapes', () => {
+  const cell = [-71.2, 42.2, -71.0, 42.4];
+  assert.equal(bboxesIntersect(cell, [-71.3, 42.1, -71.1, 42.3]), true);
+  assert.equal(bboxesIntersect(cell, { west: -71.3, south: 42.1, east: -71.1, north: 42.3 }), true);
+  assert.equal(bboxesIntersect({ west: -71.2, south: 42.2, east: -71.0, north: 42.4 }, [-71.15, 42.25, -70.9, 42.5]), true);
+  assert.equal(bboxesIntersect(cell, [-72.5, 42.2, -72.0, 42.4]), false);
+  assert.equal(bboxesIntersect(cell, { west: -71.2, south: 43.0, east: -71.0, north: 43.2 }), false);
+  assert.equal(bboxesIntersect(cell, null), false);
+  assert.equal(bboxesIntersect(cell, [-71.2, 42.2, NaN, 42.4]), false);
+});
+
+test('extractTrailingStateCode ignores street suffixes and directional tokens', () => {
+  for (const suffix of ['ct', 'ne', 'nw', 'se', 'sw', 'st', 'rd', 'ave', 'blvd', 'dr', 'ln', 'pl', 'way', 'CT', 'NE']) {
+    assert.equal(extractTrailingStateCode(['main', suffix]), '', `Expected '${suffix}' to be excluded`);
+  }
+  assert.equal(extractTrailingStateCode(['portland', 'or']), 'or');
+  assert.equal(extractTrailingStateCode(['portland', 'me']), 'me');
+  assert.equal(extractTrailingStateCode(['cambridge', 'MA']), 'ma');
+  assert.equal(extractTrailingStateCode(['downtown', 'la']), '');
+  assert.equal(extractTrailingStateCode(['walk', 'in']), '');
+  assert.equal(extractTrailingStateCode(['ma']), '');
+
+  const maCourt = { name: '123 Main Ct', streetLine: '123 Main Ct', subtitle: 'Boston, Massachusetts, United States', state: 'Massachusetts', countrycode: 'us' };
+  const dcAveNe = { name: '1600 Pennsylvania Ave NE', streetLine: '1600 Pennsylvania Ave NE', subtitle: 'Washington, District of Columbia, United States', state: 'District of Columbia', countrycode: 'us' };
+  assert.equal(isPhotonResultRelevant('123 Main Ct', maCourt), true);
+  assert.equal(isPhotonResultRelevant('1600 Pennsylvania Ave NE', dcAveNe), true);
 });

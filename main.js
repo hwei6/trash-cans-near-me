@@ -243,10 +243,10 @@ function getPlaceStateCode(place) {
   return '';
 }
 
-function extractTrailingStateCode(words) {
+export function extractTrailingStateCode(words) {
   if (!Array.isArray(words) || words.length < 2) return '';
-  const last = words[words.length - 1];
-  if (last === 'la' || last === 'in') return '';
+  const last = String(words[words.length - 1] || '').toLowerCase();
+  if (last === 'la' || last === 'in' || ADDRESS_STOPWORDS.has(last)) return '';
   return US_STATE_NAMES[last] ? last : '';
 }
 
@@ -728,6 +728,26 @@ function isCoordInBounds(coords, bounds) {
   return lng >= bounds.west || lng <= bounds.east;
 }
 
+function normalizeBounds(bounds) {
+  if (!bounds) return null;
+  if (Array.isArray(bounds)) {
+    if (bounds.length !== 4) return null;
+    const [west, south, east, north] = bounds;
+    if (![west, south, east, north].every(Number.isFinite)) return null;
+    return { west, south, east, north };
+  }
+  const { west, south, east, north } = bounds;
+  if (![west, south, east, north].every(Number.isFinite)) return null;
+  return { west, south, east, north };
+}
+
+export function bboxesIntersect(a, b) {
+  const ba = normalizeBounds(a);
+  const bb = normalizeBounds(b);
+  if (!ba || !bb) return false;
+  return ba.west <= bb.east && ba.east >= bb.west && ba.south <= bb.north && ba.north >= bb.south;
+}
+
 export function countByCategoryInBounds(features, bounds) {
   const counts = { all: 0, trash: 0, recycling: 0, waste_disposal: 0, bag: 0, other: 0 };
   if (!bounds) return counts;
@@ -1171,12 +1191,6 @@ function initApp() {
     const sw = b.getSouthWest();
     const ne = b.getNorthEast();
     return { west: sw.lng, south: sw.lat, east: ne.lng, north: ne.lat };
-  }
-
-  function bboxesIntersect(a, b) {
-    if (!a || !b) return false;
-    const [aw, as, ae, an] = a;
-    return aw <= b.east && ae >= b.west && as <= b.north && an >= b.south;
   }
 
   function updateFilterCounts() {
