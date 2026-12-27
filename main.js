@@ -503,7 +503,7 @@ export function scorePhotonResult(query, place) {
     const hasHouseNum = haystackWords.includes(houseNum);
     const streetWords = streetStrippedWords
       .slice(1)
-      .filter((w) => w.length >= 2 && !ADDRESS_STOPWORDS.has(w));
+      .filter((w) => !ADDRESS_STOPWORDS.has(w) && (w.length >= 2 || /^[a-z]$/.test(w)));
     if (!streetWords.length) return empty;
     let matched = 0;
     let usedFuzzy = false;
@@ -599,6 +599,32 @@ export function isPhotonResultRelevant(query, place) {
   return scorePhotonResult(query, place).score > 0;
 }
 
+const STREET_ABBR_MAP = {
+  street: 'st',
+  avenue: 'ave',
+  road: 'rd',
+  boulevard: 'blvd',
+  drive: 'dr',
+  lane: 'ln',
+  court: 'ct',
+  place: 'pl',
+  parkway: 'pkwy',
+  circle: 'cir',
+  square: 'sq',
+  north: 'n',
+  south: 's',
+  east: 'e',
+  west: 'w'
+};
+
+function normalizeAddressIdentity(place) {
+  if (!place) return '';
+  const raw = place.streetLine || [place.housenumber, place.street].filter(Boolean).join(' ');
+  return normalizeWords(raw)
+    .map((w) => STREET_ABBR_MAP[w] || w)
+    .join(' ');
+}
+
 function isSamePlace(a, b) {
   if (!a || !b) return false;
   const baseA = basePlaceName(a.name);
@@ -607,10 +633,26 @@ function isSamePlace(a, b) {
   const stateA = getPlaceStateCode(a);
   const stateB = getPlaceStateCode(b);
   if (stateA && stateB && stateA !== stateB) return false;
-  if (Array.isArray(a.center) && Array.isArray(b.center)) {
-    return haversineMeters(a.center, b.center) < 15000;
+
+  const addrA = normalizeAddressIdentity(a);
+  const addrB = normalizeAddressIdentity(b);
+  const zipA = String(a.postcode || '').trim().slice(0, 5);
+  const zipB = String(b.postcode || '').trim().slice(0, 5);
+  const hasCoords = Array.isArray(a.center) && Array.isArray(b.center);
+  const dist = hasCoords ? haversineMeters(a.center, b.center) : Infinity;
+
+  if (addrA && addrB) {
+    if (addrA !== addrB) return false;
+    if (zipA && zipB && zipA !== zipB) return false;
+    return hasCoords ? dist < 1000 : true;
   }
-  return true;
+  if (addrA || addrB) {
+    return hasCoords ? dist < 50 : false;
+  }
+  if (zipA && zipB && zipA !== zipB) {
+    return false;
+  }
+  return hasCoords ? dist < 15000 : true;
 }
 
 export function dedupeSuggestions(localEntries, remotePlaces, limit = 7) {

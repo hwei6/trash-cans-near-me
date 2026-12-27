@@ -377,3 +377,89 @@ test('queue coordinator handles repeat searches, rapid re-queue, bounds filterin
   assert.equal(clearState.activeToken, newTok);
   assert.equal(clearState.requestedCells.has('bos:0'), true);
 });
+
+test('single-character street names are preserved and matched strictly', () => {
+  const kStreet = {
+    name: '1600 K St NW',
+    streetLine: '1600 K St NW',
+    subtitle: 'Washington, District of Columbia, United States',
+    state: 'District of Columbia',
+    countrycode: 'us'
+  };
+  const mStreet = {
+    name: '1600 M St NW',
+    streetLine: '1600 M St NW',
+    subtitle: 'Washington, District of Columbia, United States',
+    state: 'District of Columbia',
+    countrycode: 'us'
+  };
+
+  for (const query of ['1600 K St NW', '1600 K St', '1600 K St NW, Apt 5', '1600 K St NW Washington DC']) {
+    const scored = scorePhotonResult(query, kStreet);
+    assert.equal(scored.isStreetAddress, true, `Expected street match for '${query}'`);
+    assert.equal(scored.exact, true, `Expected exact match for '${query}'`);
+    assert.equal(isPhotonResultRelevant(query, kStreet), true, `Expected relevance for '${query}'`);
+  }
+
+  assert.equal(isPhotonResultRelevant('1600 M St NW', kStreet), false);
+  assert.equal(isPhotonResultRelevant('1600 K St NW Washington DC', mStreet), false);
+  assert.equal(isPhotonResultRelevant('1600 4 St', { name: '1600 4 St', streetLine: '1600 4 St', state: 'DC', countrycode: 'us' }), false);
+});
+
+test('dedupeSuggestions keeps distinct nearby branches with different addresses', () => {
+  const branchA = {
+    name: 'Starbucks',
+    streetLine: '100 Main St',
+    subtitle: '100 Main St, Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    postcode: '02108',
+    center: [-71.057, 42.3601]
+  };
+  const branchB = {
+    name: 'Starbucks',
+    streetLine: '250 Boylston St',
+    subtitle: '250 Boylston St, Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    postcode: '02116',
+    center: [-71.069, 42.352]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [branchB]).length, 2);
+
+  // Adjacent storefronts with explicit housenumber/street fields stay distinct.
+  const adjacentA = { name: 'Cafe', housenumber: '100', street: 'Main St', state: 'Massachusetts', center: [-71.0570, 42.3601] };
+  const adjacentB = { name: 'Cafe', housenumber: '102', street: 'Main St', state: 'Massachusetts', center: [-71.05715, 42.3601] };
+  assert.equal(dedupeSuggestions([{ place: adjacentA, score: 300 }], [adjacentB]).length, 2);
+
+  // Same normalized address within 1 km collapses even with suffix variation.
+  const sameBranchAlt = {
+    name: 'Starbucks',
+    streetLine: '100 Main Street',
+    state: 'Massachusetts',
+    postcode: '02108',
+    center: [-71.05715, 42.3601]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [sameBranchAlt]).length, 1);
+
+  // Same streetLine in different postcodes within 15 km stays distinct.
+  const otherZip = {
+    name: 'Starbucks',
+    streetLine: '100 Main St',
+    state: 'Massachusetts',
+    postcode: '02139',
+    center: [-71.095, 42.365]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [otherZip]).length, 2);
+
+  // Asymmetric address: kept distinct at ~400 m, collapsed when overlapping (< 50 m).
+  const noAddrFar = { name: 'Starbucks', state: 'Massachusetts', center: [-71.057, 42.3637] };
+  const noAddrNear = { name: 'Starbucks', state: 'Massachusetts', center: [-71.0571, 42.3602] };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [noAddrFar]).length, 2);
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [noAddrNear]).length, 1);
+
+  // Local city preset still collapses with Photon city result, not with a nearby addressed venue.
+  const bostonPreset = { name: 'Boston, MA', subtitle: 'Back Bay & Beacon Hill', center: [-71.057, 42.3601] };
+  const bostonCity = { name: 'Boston', state: 'Massachusetts', center: [-71.059, 42.358] };
+  const bostonVenue = { name: 'Boston', streetLine: '100 State St', state: 'Massachusetts', center: [-71.055, 42.359] };
+  assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonCity]).length, 1);
+  assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonVenue]).length, 2);
+});
