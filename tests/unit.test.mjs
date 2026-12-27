@@ -1,0 +1,465 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CATEGORY_META,
+  classifyFeature,
+  featureKey,
+  mergeDedup,
+  escapeHtml,
+  slugify,
+  damerauLevenshtein,
+  rankPlaces,
+  parsePhotonFeatures,
+  scorePhotonResult,
+  isPhotonResultRelevant,
+  dedupeSuggestions,
+  haversineMeters,
+  formatDistance,
+  formatAccuracy,
+  buildCirclePolygon,
+  pruneExpiredCells,
+  trimFeatureListToBudget,
+  countByCategoryInBounds,
+  filterAndSortNearest,
+  isExpectedNetworkNoise,
+  shouldShowGeoLink,
+  buildWalkingDirectionsUrl,
+  bboxesIntersect,
+  extractTrailingStateCode,
+  createQueueState,
+  cancelQueuedCells,
+  enqueueCellEntries,
+  beginActiveCell,
+  settleActiveCell
+} from '../main.js';
+
+test('classification, deduplication, and escaping', () => {
+  assert.equal(classifyFeature({ amenity: 'waste_basket' }), 'trash');
+  assert.equal(classifyFeature({ amenity: 'recycling' }), 'recycling');
+  assert.equal(classifyFeature({ amenity: 'waste_disposal' }), 'waste_disposal');
+  assert.equal(classifyFeature({ amenity: 'vending_machine', vending: 'excrement_bags' }), 'bag');
+  assert.equal(classifyFeature({ vending: 'excrement_bags' }), 'bag');
+  assert.equal(classifyFeature({ 'vending:excrement_bags': 'yes' }), 'bag');
+  assert.equal(CATEGORY_META.recycling.plural, 'recycling bins');
+  assert.equal(featureKey({ properties: { '@id': 'node/42' } }), 'node/42');
+  assert.equal(featureKey({ geometry: { coordinates: [-71.057, 42.3601] } }), 'xy:-7105700:4236010');
+
+  const md = mergeDedup(
+    [{ properties: { '@id': 'node/1' } }],
+    [{ properties: { '@id': 'node/1', name: 'Updated' } }, { properties: { '@id': 'node/2' } }]
+  );
+  assert.equal(md.added, 1);
+  assert.equal(md.merged.length, 2);
+  assert.equal(escapeHtml('<script>"&\''), '&lt;script&gt;&quot;&amp;&#39;');
+  assert.equal(slugify('Boston, MA'), 'bostonma');
+});
+
+test('Damerau-Levenshtein fuzzy ranking and strict rejection', () => {
+  assert.equal(damerauLevenshtein('bosotn', 'boston'), 1);
+  assert.equal(damerauLevenshtein('sanfransico', 'sanfrancisco'), 2);
+  assert.equal(damerauLevenshtein('chciago', 'chicago'), 1);
+
+  assert.equal(rankPlaces('Boston')[0].place.name, 'Boston, MA');
+  assert.equal(rankPlaces('Boston')[0].score, 400);
+
+  const bosTypo = rankPlaces('bosotn');
+  assert.equal(bosTypo[0].place.name, 'Boston, MA');
+  assert.ok(bosTypo[0].score >= 215 && bosTypo[0].score < 390);
+
+  const sfTypo = rankPlaces('san fransico');
+  assert.equal(sfTypo[0].place.name, 'San Francisco, CA');
+  assert.ok(sfTypo[0].score >= 215 && sfTypo[0].score < 390);
+
+  const nyTypo = rankPlaces('new yrk');
+  assert.equal(nyTypo[0].place.name, 'New York City, NY');
+  assert.ok(nyTypo[0].score >= 215 && nyTypo[0].score < 390);
+
+  assert.equal(rankPlaces('dtla')[0].place.name, 'Los Angeles, CA');
+  assert.equal(rankPlaces('phila')[0].place.name, 'Philadelphia, PA');
+  assert.equal(rankPlaces('salt lake')[0].place.name, 'Salt Lake City, UT');
+
+  assert.equal(rankPlaces('zxqjvkwp').length, 0);
+  assert.equal(rankPlaces('asdfghjkl').length, 0);
+  assert.equal(rankPlaces('bostxx').length, 0);
+  assert.equal(rankPlaces('new zzz').length, 0);
+  assert.equal(rankPlaces('boston common').length, 0);
+  assert.equal(rankPlaces('portland me').length, 0);
+  assert.equal(rankPlaces('portland or')[0].place.name, 'Portland, OR');
+});
+
+test('Photon parsing, relevance gating, and suggestion dedupe', () => {
+  const parsed = parsePhotonFeatures({
+    features: [
+      {
+        geometry: { coordinates: [-71.057, 42.3601] },
+        properties: { name: 'Boston', state: 'Massachusetts', country: 'United States', countrycode: 'US', extent: [-71.2, 42.2, -70.9, 42.5] }
+      },
+      {
+        geometry: { coordinates: [-71.06, 42.35] },
+        properties: { housenumber: '123', street: 'Main St', city: 'Boston', state: 'Massachusetts', country: 'United States', countrycode: 'US', postcode: '02108' }
+      },
+      {
+        geometry: { coordinates: [10.0, 50.0] },
+        properties: { name: 'Randomdorf', country: 'Germany', countrycode: 'DE' }
+      },
+      {
+        geometry: { coordinates: [-70.2568, 43.6591] },
+        properties: { name: 'Portland', state: 'Maine', country: 'United States', countrycode: 'US' }
+      },
+      {
+        geometry: { coordinates: [0.1218, 52.2053] },
+        properties: { name: 'Cambridge', state: 'England', country: 'United Kingdom', countrycode: 'GB' }
+      }
+    ]
+  });
+
+  assert.equal(parsed.length, 5);
+  assert.equal(parsed[0].countrycode, 'us');
+  assert.equal(parsed[1].postcode, '02108');
+  assert.ok(isPhotonResultRelevant('Boston', parsed[0]));
+  assert.ok(scorePhotonResult('123 Main St Boston', parsed[1]).exact);
+  assert.ok(isPhotonResultRelevant('02108', parsed[1]));
+  assert.equal(isPhotonResultRelevant('zxqjvkwp', parsed[2]), false);
+  assert.equal(isPhotonResultRelevant('portland or', parsed[3]), false);
+  assert.ok(isPhotonResultRelevant('portland me', parsed[3]));
+  assert.equal(isPhotonResultRelevant('cambridge ma', parsed[4]), false);
+  assert.equal(isPhotonResultRelevant('boston common', parsed[0]), false);
+
+  const dedupedBos = dedupeSuggestions(
+    [{ place: { name: 'Boston, MA', center: [-71.057, 42.3601] }, score: 400 }],
+    [parsed[0]]
+  );
+  assert.equal(dedupedBos.length, 1);
+
+  const dedupedPort = dedupeSuggestions(
+    [{ place: { name: 'Portland, OR', center: [-122.6765, 45.5234] }, score: 400 }],
+    [parsed[3]]
+  );
+  assert.equal(dedupedPort.length, 2);
+});
+
+test('distance, accuracy, geometry, and cache helpers', () => {
+  assert.equal(formatDistance(100, 'metric'), '100 m');
+  assert.equal(formatDistance(2400, 'metric'), '2.4 km');
+  assert.equal(formatDistance(100, 'imperial'), '328 ft');
+  assert.equal(formatDistance(1609.344, 'imperial'), '1.0 mi');
+  assert.equal(formatDistance(20000, 'imperial'), '12 mi');
+  assert.equal(formatAccuracy(10, 'metric'), '10 m');
+  assert.equal(formatAccuracy(10, 'imperial'), '33 ft');
+  assert.ok(haversineMeters([-71.057, 42.3601], [-71.059, 42.362]) > 200);
+
+  const poly = buildCirclePolygon([-71.05, 42.36], 50);
+  assert.equal(poly.geometry.type, 'Polygon');
+  assert.equal(poly.geometry.coordinates[0].length, 37);
+
+  const pruned = pruneExpiredCells({ a: 1000, b: 9500 }, 10000, 2000);
+  assert.deepEqual(pruned.activeCells, { b: 9500 });
+  assert.ok(pruned.expiredIds.has('a'));
+
+  const trimmed = trimFeatureListToBudget(
+    [
+      { properties: { '@id': '1', __cell: 'a' } },
+      { properties: { '@id': '2', __cell: 'b' } },
+      { properties: { '@id': '3', __cell: 'b' } }
+    ],
+    new Map([['a', 1]]),
+    2
+  );
+  assert.equal(trimmed.features.length, 2);
+  assert.equal(trimmed.cells.has('a'), false);
+});
+
+test('viewport counts, nearest sorting, offline noise, and geo link detection', () => {
+  const sampleBins = [
+    { properties: { '@id': '1', __class: 'trash' }, geometry: { coordinates: [-71.057, 42.3601] } },
+    { properties: { '@id': '2', __class: 'recycling' }, geometry: { coordinates: [-71.058, 42.3605] } },
+    { properties: { '@id': '3', __class: 'trash' }, geometry: { coordinates: [-71.2, 42.5] } },
+    { properties: { '@id': '4', __class: 'bag' }, geometry: { coordinates: [-122.33, 47.6] } }
+  ];
+  const viewBounds = { west: -71.08, south: 42.34, east: -71.03, north: 42.38 };
+
+  assert.deepEqual(countByCategoryInBounds(sampleBins, viewBounds), {
+    all: 2, trash: 1, recycling: 1, waste_disposal: 0, bag: 0, other: 0
+  });
+
+  const nearestAll = filterAndSortNearest(sampleBins, 'all', [-71.0571, 42.3601], viewBounds);
+  assert.equal(nearestAll.items.length, 2);
+  assert.equal(nearestAll.usingFallback, false);
+  assert.equal(nearestAll.items[0].feature.properties['@id'], '1');
+
+  const nearestBag = filterAndSortNearest(sampleBins, 'bag', [-71.0571, 42.3601], viewBounds);
+  assert.equal(nearestBag.items.length, 0);
+  assert.equal(nearestBag.totalAllInBounds, 2);
+  assert.equal(nearestBag.totalCachedForFilter, 1);
+
+  const fallback = filterAndSortNearest(sampleBins, 'trash', [-71.2, 42.5], { west: -71.0, south: 42.0, east: -70.9, north: 42.1 });
+  assert.equal(fallback.usingFallback, true);
+  assert.equal(fallback.items[0].feature.properties['@id'], '3');
+
+  assert.equal(isExpectedNetworkNoise({ name: 'AbortError' }, true), true);
+  assert.equal(isExpectedNetworkNoise({ message: 'Failed to fetch' }, false), true);
+  assert.equal(isExpectedNetworkNoise({ status: 503, message: 'Offline' }, true), true);
+  assert.equal(isExpectedNetworkNoise({ status: 503, message: 'Service Unavailable' }, true), false);
+  assert.equal(isExpectedNetworkNoise({ status: 500, message: 'Internal Server Error' }, true), false);
+
+  assert.equal(shouldShowGeoLink({ userAgentData: { mobile: true } }, null), true);
+  assert.equal(shouldShowGeoLink({ userAgentData: { mobile: false } }, null), false);
+  assert.equal(shouldShowGeoLink({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', maxTouchPoints: 0 }, { matchMedia: () => ({ matches: false }) }), false);
+  assert.equal(shouldShowGeoLink({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)', maxTouchPoints: 5 }, { matchMedia: () => ({ matches: true }) }), true);
+
+  assert.equal(
+    buildWalkingDirectionsUrl(42.362, -71.059),
+    'https://www.google.com/maps/dir/?api=1&destination=42.362,-71.059&travelmode=walking'
+  );
+  assert.equal(
+    buildWalkingDirectionsUrl('42.36&x=1', '-71.05'),
+    'https://www.google.com/maps/dir/?api=1&destination=42.36%26x%3D1,-71.05&travelmode=walking'
+  );
+});
+
+test('bboxesIntersect accepts array and object bounds shapes', () => {
+  const cell = [-71.2, 42.2, -71.0, 42.4];
+  assert.equal(bboxesIntersect(cell, [-71.3, 42.1, -71.1, 42.3]), true);
+  assert.equal(bboxesIntersect(cell, { west: -71.3, south: 42.1, east: -71.1, north: 42.3 }), true);
+  assert.equal(bboxesIntersect({ west: -71.2, south: 42.2, east: -71.0, north: 42.4 }, [-71.15, 42.25, -70.9, 42.5]), true);
+  assert.equal(bboxesIntersect(cell, [-72.5, 42.2, -72.0, 42.4]), false);
+  assert.equal(bboxesIntersect(cell, { west: -71.2, south: 43.0, east: -71.0, north: 43.2 }), false);
+  assert.equal(bboxesIntersect(cell, null), false);
+  assert.equal(bboxesIntersect(cell, [-71.2, 42.2, NaN, 42.4]), false);
+});
+
+test('extractTrailingStateCode ignores street suffixes and directional tokens', () => {
+  for (const suffix of ['ct', 'ne', 'nw', 'se', 'sw', 'st', 'rd', 'ave', 'blvd', 'dr', 'ln', 'pl', 'way', 'CT', 'NE']) {
+    assert.equal(extractTrailingStateCode(['main', suffix]), '', `Expected '${suffix}' to be excluded`);
+  }
+  assert.equal(extractTrailingStateCode(['portland', 'or']), 'or');
+  assert.equal(extractTrailingStateCode(['portland', 'me']), 'me');
+  assert.equal(extractTrailingStateCode(['cambridge', 'MA']), 'ma');
+  assert.equal(extractTrailingStateCode(['downtown', 'la']), '');
+  assert.equal(extractTrailingStateCode(['walk', 'in']), '');
+  assert.equal(extractTrailingStateCode(['ma']), '');
+
+  const maCourt = { name: '123 Main Ct', streetLine: '123 Main Ct', subtitle: 'Boston, Massachusetts, United States', state: 'Massachusetts', countrycode: 'us' };
+  const dcAveNe = { name: '1600 Pennsylvania Ave NE', streetLine: '1600 Pennsylvania Ave NE', subtitle: 'Washington, District of Columbia, United States', state: 'District of Columbia', countrycode: 'us' };
+  assert.equal(isPhotonResultRelevant('123 Main Ct', maCourt), true);
+  assert.equal(isPhotonResultRelevant('1600 Pennsylvania Ave NE', dcAveNe), true);
+});
+
+test('street-address scoring strips unit designators and following identifiers', () => {
+  const building = {
+    name: '123 Main St',
+    streetLine: '123 Main St',
+    subtitle: 'Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    countrycode: 'us',
+    postcode: '02108'
+  };
+  const queries = [
+    '123 Main St Apt 12',
+    '123 Main St, Apt. #12B, Boston, MA',
+    '123 Main St Suite 400',
+    '123 Main St Ste 2B',
+    '123 Main St Unit B',
+    '123 Main St Bldg 3 Apt 12',
+    '123 Main St Fl 2',
+    '123 Main St Floor 5',
+    '123 Main St #4',
+    '123 Main St, # 4B, Boston, MA',
+    '123 Main St Apt 12-A',
+    '123 Main St Unit CA'
+  ];
+  for (const query of queries) {
+    const scored = scorePhotonResult(query, building);
+    assert.equal(scored.isStreetAddress, true, `Expected street address match for '${query}'`);
+    assert.equal(scored.exact, true, `Expected exact match for '${query}'`);
+    assert.equal(isPhotonResultRelevant(query, building), true, `Expected relevance for '${query}'`);
+  }
+
+  // Ensure explicit mismatched states and different streets remain rejected.
+  assert.equal(isPhotonResultRelevant('123 Main St Apt 12, CA', building), false);
+  assert.equal(isPhotonResultRelevant('123 Oak St Apt 12', building), false);
+});
+
+test('queue coordinator handles repeat searches, rapid re-queue, bounds filtering, and generation bumps', () => {
+  const boston = { id: 'bos:0', bbox: [-71.1, 42.3, -71.0, 42.4] };
+  const bostonAdj = { id: 'bos:1', bbox: [-71.0, 42.3, -70.9, 42.4] };
+  const seattle = { id: 'sea:0', bbox: [-122.4, 47.55, -122.3, 47.65] };
+
+  // Repeat search in the same area keeps the active fetch and avoids duplicate enqueue.
+  const state = createQueueState();
+  const c1 = new AbortController();
+  assert.equal(enqueueCellEntries(state, [boston, bostonAdj], { prioritize: true, force: false }), 2);
+  const first = state.queue.shift();
+  const tok1 = beginActiveCell(state, first, c1);
+  assert.equal(tok1.id, 'bos:0');
+  assert.equal(tok1.force, false);
+
+  const repeatRes = cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['bos:0', 'bos:1'])
+  });
+  assert.deepEqual(repeatRes, { keptActive: true, abortedActive: false });
+  assert.equal(c1.signal.aborted, false);
+  assert.equal(tok1.force, true);
+  assert.equal(state.activeToken, tok1);
+  assert.equal(state.requestedCells.has('bos:0'), true);
+  assert.equal(enqueueCellEntries(state, [boston, bostonAdj], { prioritize: true, force: true }), 1);
+  assert.equal(state.queue.length, 1);
+  assert.equal(state.queue[0].id, 'bos:1');
+
+  // Rapid Boston -> Seattle -> Boston before tok1 settles never drops replacement bos:0.
+  const c2 = new AbortController();
+  const seaRes = cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['sea:0'])
+  });
+  assert.deepEqual(seaRes, { keptActive: false, abortedActive: true });
+  assert.equal(c1.signal.aborted, true);
+  assert.equal(tok1.aborted, true);
+  assert.equal(state.requestedCells.has('bos:0'), false);
+  assert.equal(state.activeToken, null);
+  assert.equal(enqueueCellEntries(state, [seattle], { prioritize: true, force: true }), 1);
+  const tok2 = beginActiveCell(state, state.queue.shift(), c2);
+
+  const c3 = new AbortController();
+  cancelQueuedCells(state, {
+    includeForced: true,
+    abortActive: true,
+    keepCellIds: new Set(['bos:0'])
+  });
+  assert.equal(c2.signal.aborted, true);
+  assert.equal(enqueueCellEntries(state, [boston], { prioritize: true, force: true }), 1);
+  const tok3 = beginActiveCell(state, state.queue.shift(), c3);
+
+  assert.equal(settleActiveCell(state, tok1), false);
+  assert.equal(settleActiveCell(state, tok2), false);
+  assert.equal(state.activeToken, tok3);
+  assert.equal(state.requestedCells.has('bos:0'), true);
+  assert.equal(c3.signal.aborted, false);
+
+  assert.equal(settleActiveCell(state, tok3), true);
+  assert.equal(state.activeToken, null);
+  assert.equal(state.requestedCells.has('bos:0'), false);
+
+  // moveend with includeForced: false keeps forced fetches outside keepBounds,
+  // keeps non-forced fetches intersecting keepBounds, and aborts non-forced fetches outside keepBounds.
+  const forcedState = createQueueState();
+  const fc = new AbortController();
+  enqueueCellEntries(forcedState, [boston], { prioritize: true, force: true });
+  beginActiveCell(forcedState, forcedState.queue.shift(), fc);
+  cancelQueuedCells(forcedState, { includeForced: false, keepBounds: seattle.bbox });
+  assert.equal(fc.signal.aborted, false);
+  assert.ok(forcedState.activeToken);
+
+  const panState = createQueueState();
+  const pc = new AbortController();
+  enqueueCellEntries(panState, [boston], { prioritize: true, force: false });
+  beginActiveCell(panState, panState.queue.shift(), pc);
+  cancelQueuedCells(panState, { includeForced: false, keepBounds: { west: -71.05, south: 42.32, east: -70.95, north: 42.38 } });
+  assert.equal(pc.signal.aborted, false);
+  cancelQueuedCells(panState, { includeForced: false, keepBounds: seattle.bbox });
+  assert.equal(pc.signal.aborted, true);
+  assert.equal(panState.activeToken, null);
+
+  // Generation bump on cache clear prevents stale token settlement from mutating replacement state.
+  const clearState = createQueueState();
+  const oldCtrl = new AbortController();
+  enqueueCellEntries(clearState, [boston], { prioritize: true, force: true });
+  const oldTok = beginActiveCell(clearState, clearState.queue.shift(), oldCtrl);
+  clearState.generation += 1;
+  cancelQueuedCells(clearState, { includeForced: true, abortActive: true });
+  assert.equal(oldCtrl.signal.aborted, true);
+  enqueueCellEntries(clearState, [boston], { prioritize: true, force: true });
+  const newTok = beginActiveCell(clearState, clearState.queue.shift(), new AbortController());
+  assert.equal(settleActiveCell(clearState, oldTok), false);
+  assert.equal(clearState.activeToken, newTok);
+  assert.equal(clearState.requestedCells.has('bos:0'), true);
+});
+
+test('single-character street names are preserved and matched strictly', () => {
+  const kStreet = {
+    name: '1600 K St NW',
+    streetLine: '1600 K St NW',
+    subtitle: 'Washington, District of Columbia, United States',
+    state: 'District of Columbia',
+    countrycode: 'us'
+  };
+  const mStreet = {
+    name: '1600 M St NW',
+    streetLine: '1600 M St NW',
+    subtitle: 'Washington, District of Columbia, United States',
+    state: 'District of Columbia',
+    countrycode: 'us'
+  };
+
+  for (const query of ['1600 K St NW', '1600 K St', '1600 K St NW, Apt 5', '1600 K St NW Washington DC']) {
+    const scored = scorePhotonResult(query, kStreet);
+    assert.equal(scored.isStreetAddress, true, `Expected street match for '${query}'`);
+    assert.equal(scored.exact, true, `Expected exact match for '${query}'`);
+    assert.equal(isPhotonResultRelevant(query, kStreet), true, `Expected relevance for '${query}'`);
+  }
+
+  assert.equal(isPhotonResultRelevant('1600 M St NW', kStreet), false);
+  assert.equal(isPhotonResultRelevant('1600 K St NW Washington DC', mStreet), false);
+  assert.equal(isPhotonResultRelevant('1600 4 St', { name: '1600 4 St', streetLine: '1600 4 St', state: 'DC', countrycode: 'us' }), false);
+});
+
+test('dedupeSuggestions keeps distinct nearby branches with different addresses', () => {
+  const branchA = {
+    name: 'Starbucks',
+    streetLine: '100 Main St',
+    subtitle: '100 Main St, Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    postcode: '02108',
+    center: [-71.057, 42.3601]
+  };
+  const branchB = {
+    name: 'Starbucks',
+    streetLine: '250 Boylston St',
+    subtitle: '250 Boylston St, Boston, Massachusetts, United States',
+    state: 'Massachusetts',
+    postcode: '02116',
+    center: [-71.069, 42.352]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [branchB]).length, 2);
+
+  // Adjacent storefronts with explicit housenumber/street fields stay distinct.
+  const adjacentA = { name: 'Cafe', housenumber: '100', street: 'Main St', state: 'Massachusetts', center: [-71.0570, 42.3601] };
+  const adjacentB = { name: 'Cafe', housenumber: '102', street: 'Main St', state: 'Massachusetts', center: [-71.05715, 42.3601] };
+  assert.equal(dedupeSuggestions([{ place: adjacentA, score: 300 }], [adjacentB]).length, 2);
+
+  // Same normalized address within 1 km collapses even with suffix variation.
+  const sameBranchAlt = {
+    name: 'Starbucks',
+    streetLine: '100 Main Street',
+    state: 'Massachusetts',
+    postcode: '02108',
+    center: [-71.05715, 42.3601]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [sameBranchAlt]).length, 1);
+
+  // Same streetLine in different postcodes within 15 km stays distinct.
+  const otherZip = {
+    name: 'Starbucks',
+    streetLine: '100 Main St',
+    state: 'Massachusetts',
+    postcode: '02139',
+    center: [-71.095, 42.365]
+  };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [otherZip]).length, 2);
+
+  // Asymmetric address: kept distinct at ~400 m, collapsed when overlapping (< 50 m).
+  const noAddrFar = { name: 'Starbucks', state: 'Massachusetts', center: [-71.057, 42.3637] };
+  const noAddrNear = { name: 'Starbucks', state: 'Massachusetts', center: [-71.0571, 42.3602] };
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [noAddrFar]).length, 2);
+  assert.equal(dedupeSuggestions([{ place: branchA, score: 300 }], [noAddrNear]).length, 1);
+
+  // Local city preset still collapses with Photon city result, not with a nearby addressed venue.
+  const bostonPreset = { name: 'Boston, MA', subtitle: 'Back Bay & Beacon Hill', center: [-71.057, 42.3601] };
+  const bostonCity = { name: 'Boston', state: 'Massachusetts', center: [-71.059, 42.358] };
+  const bostonVenue = { name: 'Boston', streetLine: '100 State St', state: 'Massachusetts', center: [-71.055, 42.359] };
+  assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonCity]).length, 1);
+  assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonVenue]).length, 2);
+});

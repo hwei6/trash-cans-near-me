@@ -35,23 +35,78 @@
         <button id="searchBtn" type="submit" title="Search">Search</button>
         <ul id="searchSuggestions" class="search-suggestions" role="listbox" aria-label="Suggested locations"></ul>
       </form>
-      <button id="locateBtn" type="button" title="Center map on your current position">Current location</button>
+      <div class="header-actions">
+        <button id="locateBtn" type="button" aria-label="Current location" title="Center map on your current position (Alt+L)">
+          <span class="label-desktop">Current location</span>
+          <span class="label-mobile" aria-hidden="true">Locate</span>
+        </button>
+        <button id="settingsBtn" type="button" class="icon-btn" aria-label="Settings" aria-expanded="false" aria-controls="settingsPanel" title="Settings">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+      <div id="settingsPanel" class="settings-panel" role="dialog" aria-label="Settings" hidden>
+        <div class="settings-section">
+          <div class="settings-label" id="unitGroupLabel">Distance units</div>
+          <div class="unit-toggle" role="group" aria-labelledby="unitGroupLabel">
+            <button type="button" class="unit-btn active" data-unit="imperial" aria-pressed="true">mi / ft</button>
+            <button type="button" class="unit-btn" data-unit="metric" aria-pressed="false">km / m</button>
+          </div>
+        </div>
+        <div class="settings-section">
+          <div class="settings-label">Offline storage</div>
+          <div class="cache-controls">
+            <button type="button" id="clearCacheBtn" class="secondary-btn">Clear cached data</button>
+            <div id="clearCacheConfirm" class="cache-confirm" hidden>
+              <span>Remove saved bins and cached map tiles?</span>
+              <div class="cache-confirm-actions">
+                <button type="button" id="confirmClearCacheBtn" class="danger-btn">Clear data</button>
+                <button type="button" id="cancelClearCacheBtn" class="secondary-btn">Cancel</button>
+              </div>
+            </div>
+          </div>
+          <div id="settingsStatus" class="settings-status" role="status" aria-live="polite"></div>
+        </div>
+        <div class="settings-section shortcuts-section">
+          <div class="settings-label">Keyboard shortcuts</div>
+          <dl class="shortcut-list">
+            <div><dt><kbd>/</kbd></dt><dd>Focus search</dd></div>
+            <div><dt><kbd>Alt</kbd>+<kbd>L</kbd></dt><dd>Current location</dd></div>
+            <div><dt><kbd>Esc</kbd></dt><dd>Close panel or popup</dd></div>
+          </dl>
+        </div>
+      </div>
     </header>
 
     <main class="map-wrap" aria-label="Map view">
       <div id="map" role="region" aria-label="Map of public waste and recycling bins"></div>
-      <div id="offlineBanner" class="offline-banner" role="status" aria-live="polite" hidden>Offline: showing cached data.</div>
+      <div class="map-top-stack">
+        <div id="offlineBanner" class="offline-banner" role="status" aria-live="polite" hidden>Offline: showing cached data.</div>
+        <div id="didYouMean" class="did-you-mean" role="region" aria-label="Did you mean suggestions" aria-live="polite" hidden></div>
+      </div>
       <div class="status" id="status" role="status" aria-live="polite">Loading app...</div>
     </main>
 
-    <footer class="bottom-sheet" aria-label="Filters and attribution">
-      <div class="filter-row" role="group" aria-label="Filter bin categories">
-        <button type="button" class="chip active" data-filter="all" aria-pressed="true">All</button>
-        <button type="button" class="chip" data-filter="trash" aria-pressed="false">Waste baskets</button>
-        <button type="button" class="chip" data-filter="recycling" aria-pressed="false">Recycling</button>
-        <button type="button" class="chip" data-filter="waste_disposal" aria-pressed="false">Waste disposal</button>
-        <button type="button" class="chip" data-filter="bag" aria-pressed="false">Bag dispensers</button>
+    <footer class="bottom-sheet" aria-label="Filters, nearest bins, and attribution">
+      <div class="sheet-toolbar">
+        <div class="filter-row" role="group" aria-label="Filter bin categories">
+          <button type="button" class="chip active" data-filter="all" data-label="All" aria-pressed="true">All</button>
+          <button type="button" class="chip" data-filter="trash" data-label="Waste baskets" aria-pressed="false">Waste baskets</button>
+          <button type="button" class="chip" data-filter="recycling" data-label="Recycling" aria-pressed="false">Recycling</button>
+          <button type="button" class="chip" data-filter="waste_disposal" data-label="Waste disposal" aria-pressed="false">Waste disposal</button>
+          <button type="button" class="chip" data-filter="bag" data-label="Bag dispensers" aria-pressed="false">Bag dispensers</button>
+        </div>
+        <button id="nearestToggle" type="button" class="nearest-toggle" aria-expanded="false" aria-controls="nearestPanel">Nearest bins</button>
       </div>
+      <section id="nearestPanel" class="nearest-panel" aria-label="Nearest bins list" hidden>
+        <div class="nearest-header">
+          <span id="nearestSubtitle" class="nearest-subtitle">Closest to map center</span>
+          <button id="nearestCloseBtn" type="button" class="nearest-close" aria-label="Close nearest bins list">&times;</button>
+        </div>
+        <div id="nearestContent" class="nearest-content"></div>
+      </section>
       <div class="legend" aria-label="Map legend">
         <span><i class="dot trash" aria-hidden="true"></i>Waste baskets</span>
         <span><i class="dot recycle" aria-hidden="true"></i>Recycling</span>
