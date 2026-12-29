@@ -37,13 +37,19 @@ import {
   beginActiveCell,
   settleActiveCell,
   OVERPASS_ENDPOINTS,
+  loadStickyMirrorIndex,
+  saveStickyMirrorIndex,
   createOverpassMirrorState,
   getAvailableOverpassMirrors,
   getEarliestOverpassRetryMs,
+  relaxOverpassCooldownsForManualAction,
   isFailoverEligibleError,
   isExpectedExhaustionError,
   shouldLogCellFetchError,
   formatOverpassBackoffMessage,
+  buildOverpassQuery,
+  buildCenterSubBox,
+  computeAdaptiveRetryCell,
   recordOverpassFailure,
   recordOverpassSuccess,
   resetOverpassMirrorState,
@@ -481,7 +487,7 @@ test('dedupeSuggestions keeps distinct nearby branches with different addresses'
   assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonVenue]).length, 2);
 });
 
-test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => {
+test('Overpass mirror selection, cooldown caps, manual relaxation, sticky index, and reset', () => {
   assert.deepEqual(OVERPASS_ENDPOINTS, [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.private.coffee/api/interpreter'
@@ -493,33 +499,67 @@ test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => 
   assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
   assert.equal(getEarliestOverpassRetryMs(state, t0), 0);
 
-  // 429 honors Retry-After and rotates starting mirror.
+  // 429 honors Retry-After (capped at 60s) and rotates starting mirror.
   const d1 = recordOverpassFailure(state, endpoints[0], { status: 429, retryAfterMs: 12000 }, t0);
   assert.equal(d1, 12000);
   assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[1], endpoints[2]]);
 
-  // Connection refusal applies the longer initial cooldown (180s).
+  // Connection refusal starts at 20s and caps at 60s.
   const connErr = new TypeError('Failed to fetch');
   connErr.cause = { code: 'ECONNREFUSED' };
-  const d2 = recordOverpassFailure(state, endpoints[1], connErr, t0);
-  assert.equal(d2, 180000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0), 20000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 20000), 40000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 60000), 60000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 120000), 60000);
   assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[2]]);
 
-  // Mirror 3 timeout puts all mirrors on cooldown; earliest retry equals mirror 1's Retry-After.
-  const d3 = recordOverpassFailure(state, endpoints[2], { name: 'AbortError', timedOut: true }, t0);
-  assert.equal(d3, 30000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), []);
-  assert.equal(getEarliestOverpassRetryMs(state, t0 + 5000), 7000);
+  // Timeout / 504 starts at 8s and caps at 30s.
+  assert.equal(recordOverpassFailure(state, endpoints[2], { name: 'AbortError', timedOut: true }, t0), 8000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 504 }, t0 + 8000), 16000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 408 }, t0 + 24000), 30000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 504 }, t0 + 54000), 30000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 1000), []);
+  assert.equal(getEarliestOverpassRetryMs(state, t0 + 1000), 11000);
 
-  // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking.
+  // 429 without Retry-After starts at 15s and caps at 60s; Retry-After > 60s clamps to 60s.
+  const rlState = createOverpassMirrorState(['https://rl.example/api']);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 15000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 30000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 60000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 60000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429, retryAfterMs: 180000 }, t0), 60000);
+
+  // Manual retry relaxation refuses mirrors cooled < 5s and unlocks mirrors cooled >= 5s.
+  const relaxState = createOverpassMirrorState(['https://a.example/api', 'https://b.example/api']);
+  recordOverpassFailure(relaxState, 'https://a.example/api', { status: 504 }, 10000);
+  recordOverpassFailure(relaxState, 'https://b.example/api', connErr, 10000);
+  assert.equal(relaxOverpassCooldownsForManualAction(relaxState, { minElapsedMs: 5000, now: 14999 }), false);
+  assert.equal(relaxOverpassCooldownsForManualAction(relaxState, { minElapsedMs: 5000, now: 15000 }), true);
+  assert.deepEqual(getAvailableOverpassMirrors(relaxState, 15000), ['https://a.example/api', 'https://b.example/api']);
+
+  // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking and invokes onHealthy.
   assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [endpoints[0]]);
-  recordOverpassSuccess(state, endpoints[0]);
+  let healthyIdx = -1;
+  recordOverpassSuccess(state, endpoints[0], { onHealthy: (idx) => { healthyIdx = idx; } });
+  assert.equal(healthyIdx, 0);
   assert.equal(state.failures.has(endpoints[0]), false);
   assert.equal(state.cooldownUntil.has(endpoints[0]), false);
+  assert.equal(state.lastFailureAt.has(endpoints[0]), false);
 
   resetOverpassMirrorState(state);
   assert.equal(state.nextIndex, 0);
   assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
+
+  // Sticky mirror sessionStorage persistence validates index and age, and ignores throwing storage.
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  saveStickyMirrorIndex(storage, 1, t0);
+  assert.equal(loadStickyMirrorIndex(storage, 2, t0 + 1000), 1);
+  assert.equal(loadStickyMirrorIndex(storage, 2, t0 + 1000 * 60 * 31), 0);
+  assert.equal(loadStickyMirrorIndex(storage, 1, t0 + 1000), 0);
+  const broken = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } };
+  saveStickyMirrorIndex(broken, 1, t0);
+  assert.equal(loadStickyMirrorIndex(broken, 2, t0), 0);
 
   assert.equal(isFailoverEligibleError({ status: 429 }), true);
   assert.equal(isFailoverEligibleError({ status: 503 }), true);
@@ -548,8 +588,55 @@ test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => 
   assert.equal(shouldLogCellFetchError({ status: 500 }), true);
 });
 
+test('compact merged Overpass QL covers all 4 bin categories and adaptive sub-box shrinks on 504/timeout', () => {
+  const q = buildOverpassQuery([-71.08, 42.34, -71.04, 42.38], 12, 4194304);
+  assert.ok(q.startsWith('[out:json][timeout:12][maxsize:4194304][bbox:42.34,-71.08,42.38,-71.04];'), q);
+  assert.ok(q.endsWith('out body qt;'), q);
+  assert.equal((q.match(/\[bbox:/g) || []).length, 1);
+
+  const amenityMatch = q.match(/node\["amenity"~"([^"]+)"\];/);
+  const vendingMatch = q.match(/node\["vending"~"([^"]+)"\];/);
+  assert.ok(amenityMatch, q);
+  assert.ok(vendingMatch, q);
+  assert.ok(q.includes('node["vending:excrement_bags"="yes"];'), q);
+  const amenityRe = new RegExp(amenityMatch[1]);
+  const vendingRe = new RegExp(vendingMatch[1]);
+  for (const val of ['waste_basket', 'recycling', 'waste_disposal']) {
+    assert.equal(amenityRe.test(val), true, val);
+  }
+  assert.equal(amenityRe.test('bench'), false);
+  for (const val of ['excrement_bags', 'dog_excrement_bags', 'dog_waste_bags', 'pet_waste_bags', 'waste_bags', 'drinks; excrement_bags']) {
+    assert.equal(vendingRe.test(val), true, val);
+  }
+  assert.equal(vendingRe.test('drinks'), false);
+
+  // Adaptive sub-box shrinks 0.04° -> 0.02° around viewport center (including near a cell edge).
+  const cell = { id: '-1777:1058', bbox: [-71.08, 42.34, -71.04, 42.38], force: true, retries: 0 };
+  const sub = buildCenterSubBox(cell.bbox, 0.02, [-71.055, 42.3401]);
+  assert.ok(sub);
+  assert.ok(Math.abs((sub[2] - sub[0]) - 0.02) < 1e-6);
+  assert.ok(Math.abs((sub[3] - sub[1]) - 0.02) < 1e-6);
+  assert.ok(sub[0] >= cell.bbox[0] && sub[2] <= cell.bbox[2]);
+  assert.ok(sub[1] >= cell.bbox[1] && sub[3] <= cell.bbox[3]);
+  assert.equal(buildCenterSubBox(sub, 0.02), null);
+
+  const retrySub = computeAdaptiveRetryCell(cell, { allMirrorsUnavailable: true, lastStatus: 504 }, [-71.055, 42.361]);
+  assert.equal(retrySub.isSubBox, true);
+  assert.equal(retrySub.retries, 1);
+  assert.ok(Math.abs((retrySub.bbox[2] - retrySub.bbox[0]) - 0.02) < 1e-6);
+
+  // Already-shrunk sub-box does not loop or shrink again.
+  assert.equal(computeAdaptiveRetryCell(retrySub, { allMirrorsUnavailable: true, lastStatus: 504 }), null);
+
+  // Non-timeout mirror exhaustion still allows one regular retry.
+  const retrySame = computeAdaptiveRetryCell(cell, { allMirrorsUnavailable: true, allRateLimited: true });
+  assert.equal(retrySame.isSubBox, undefined);
+  assert.equal(retrySame.retries, 1);
+  assert.deepEqual(retrySame.bbox, cell.bbox);
+});
+
 test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses expected exhaustions', async () => {
-  const bbox = [-71.1, 42.3, -71.0, 42.4];
+  const bbox = [-71.08, 42.34, -71.04, 42.38];
   const makeOk = (id, lat, lon) => ({
     ok: true,
     status: 200,
@@ -568,11 +655,13 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses ex
   const state = createOverpassMirrorState(mirrors);
   const seen = [];
   let capturedBody = '';
+  let healthyIndex = -1;
   const features = await fetchOverpassWithFailover(bbox, {
     state,
-    timeoutMs: 18000,
+    timeoutMs: 15000,
     nowFn: () => now,
     isOnline: () => true,
+    onHealthy: (idx) => { healthyIndex = idx; },
     fetchImpl: async (url, init) => {
       seen.push(url);
       capturedBody = String(init?.body || '');
@@ -584,8 +673,11 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses ex
     }
   });
   assert.deepEqual(seen, mirrors);
+  assert.equal(healthyIndex, 2);
   const decodedBody = decodeURIComponent(capturedBody.replace(/\+/g, ' '));
-  assert.ok(decodedBody.includes('[timeout:15]'), capturedBody);
+  assert.ok(decodedBody.includes('[timeout:12]'), capturedBody);
+  assert.ok(decodedBody.includes('[maxsize:4194304]'), capturedBody);
+  assert.ok(decodedBody.includes('[bbox:42.34,-71.08,42.38,-71.04]'), capturedBody);
   assert.ok(decodedBody.includes('out body qt;'), capturedBody);
   assert.equal(features.length, 1);
   assert.equal(features[0].properties['@id'], 'node/77');

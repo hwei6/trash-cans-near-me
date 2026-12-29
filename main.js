@@ -19,20 +19,27 @@ const LEGACY_KEYS = [
 const CACHE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7;
 const MAX_CACHED_FEATURES = 8000;
 
-const FETCH_GRID_SIZE_DEG = 0.1;
+const SS_HEALTHY_MIRROR_KEY = 'tcnm:overpass-mirror:v1';
+const STICKY_MIRROR_MAX_AGE_MS = 1000 * 60 * 30;
+
+const FETCH_GRID_SIZE_DEG = 0.04;
+const ADAPTIVE_SUBBOX_DEG = 0.02;
 const MIN_FETCH_ZOOM = 12;
-const MAX_CELLS_PER_BATCH = 6;
-const SEARCH_CELL_RADIUS_DEG = 0.06;
+const MAX_CELLS_PER_BATCH = 4;
+const SEARCH_CELL_RADIUS_DEG = 0.025;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
 const MOVEEND_DEBOUNCE_MS = 250;
 
-const OVERPASS_TIMEOUT_MS = 18000;
-const OVERPASS_MIRROR_COOLDOWN_MS = 60000;
-const OVERPASS_NETWORK_COOLDOWN_MS = 45000;
-const OVERPASS_CONN_REFUSED_COOLDOWN_MS = 180000;
-const OVERPASS_TIMEOUT_COOLDOWN_MS = 30000;
-const OVERPASS_SERVER_COOLDOWN_MS = 30000;
-const OVERPASS_COOLDOWN_MAX_MS = 300000;
+const OVERPASS_TIMEOUT_MS = 15000;
+const OVERPASS_MAXSIZE_BYTES = 4194304;
+const OVERPASS_MIRROR_COOLDOWN_MS = 15000;
+const OVERPASS_NETWORK_COOLDOWN_MS = 20000;
+const OVERPASS_CONN_REFUSED_COOLDOWN_MS = 20000;
+const OVERPASS_TIMEOUT_COOLDOWN_MS = 8000;
+const OVERPASS_TIMEOUT_COOLDOWN_MAX_MS = 30000;
+const OVERPASS_SERVER_COOLDOWN_MS = 8000;
+const OVERPASS_COOLDOWN_MAX_MS = 60000;
+const OVERPASS_MANUAL_RETRY_MIN_WAIT_MS = 5000;
 const TILE_SLOW_MS = 6000;
 const TILE_HINT_COOLDOWN_MS = 15000;
 const TILE_SLOW_COOLDOWN_MS = 30000;
@@ -49,7 +56,7 @@ const NEAREST_MAX_FALLBACK_METERS = 50000;
 const USER_ORIGIN_MAX_DIST_METERS = 25000;
 
 const BACKOFF_BASE_MS = 3000;
-const BACKOFF_MAX_MS = 60000;
+const BACKOFF_MAX_MS = 30000;
 
 const DIRECT_LOCAL_MATCH_SCORE = 390;
 const DID_YOU_MEAN_MIN_SCORE = 215;
@@ -921,7 +928,8 @@ export function enqueueCellEntries(state, cells, { prioritize = false, force = f
       id: cell.id,
       bbox: cell.bbox,
       force: Boolean(force),
-      retries: Number.isFinite(cell.retries) ? cell.retries : 0
+      retries: Number.isFinite(cell.retries) ? cell.retries : 0,
+      isSubBox: Boolean(cell.isSubBox)
     };
     if (prioritize) {
       state.queue.unshift(payload);
@@ -968,12 +976,42 @@ function parseRetryAfterMs(value) {
   return Number.isFinite(ms) && ms > 0 ? Math.min(OVERPASS_COOLDOWN_MAX_MS, ms) : 0;
 }
 
-export function createOverpassMirrorState(endpoints = OVERPASS_ENDPOINTS) {
+export function loadStickyMirrorIndex(storage, endpointCount = OVERPASS_ENDPOINTS.length, now = Date.now(), maxAgeMs = STICKY_MIRROR_MAX_AGE_MS) {
+  if (!storage || typeof storage.getItem !== 'function' || endpointCount <= 0) return 0;
+  try {
+    const raw = storage.getItem(SS_HEALTHY_MIRROR_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    const idx = parsed?.index;
+    const ts = parsed?.ts;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= endpointCount) return 0;
+    if (!Number.isFinite(ts) || ts > now || (now - ts) > maxAgeMs) return 0;
+    return idx;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveStickyMirrorIndex(storage, index, now = Date.now()) {
+  if (!storage || typeof storage.setItem !== 'function' || !Number.isInteger(index) || index < 0) return;
+  try {
+    storage.setItem(SS_HEALTHY_MIRROR_KEY, JSON.stringify({ index, ts: now }));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+export function createOverpassMirrorState(endpoints = OVERPASS_ENDPOINTS, initialIndex = 0) {
+  const list = Array.isArray(endpoints) ? [...endpoints] : [...OVERPASS_ENDPOINTS];
+  const safeIndex = list.length > 0 && Number.isInteger(initialIndex)
+    ? ((initialIndex % list.length) + list.length) % list.length
+    : 0;
   return {
-    endpoints: Array.isArray(endpoints) ? [...endpoints] : [...OVERPASS_ENDPOINTS],
+    endpoints: list,
     cooldownUntil: new Map(),
+    lastFailureAt: new Map(),
     failures: new Map(),
-    nextIndex: 0
+    nextIndex: safeIndex
   };
 }
 
@@ -1000,6 +1038,27 @@ export function getEarliestOverpassRetryMs(state, now = Date.now()) {
     if (wait < minWait) minWait = wait;
   }
   return Number.isFinite(minWait) ? minWait : OVERPASS_NETWORK_COOLDOWN_MS;
+}
+
+export function relaxOverpassCooldownsForManualAction(
+  state,
+  { minElapsedMs = OVERPASS_MANUAL_RETRY_MIN_WAIT_MS, now = Date.now() } = {}
+) {
+  if (!state || !Array.isArray(state.endpoints)) return false;
+  let hasAvailable = false;
+  for (const endpoint of state.endpoints) {
+    const until = state.cooldownUntil.get(endpoint) || 0;
+    if (until <= now) {
+      hasAvailable = true;
+      continue;
+    }
+    const failedAt = state.lastFailureAt?.get(endpoint);
+    if (Number.isFinite(failedAt) && (now - failedAt) >= minElapsedMs) {
+      state.cooldownUntil.delete(endpoint);
+      hasAvailable = true;
+    }
+  }
+  return hasAvailable;
 }
 
 function isConnectionRefusedError(err) {
@@ -1058,19 +1117,23 @@ export function formatOverpassBackoffMessage(kind, retryMs) {
   }
 }
 
+function isTimeoutError(err) {
+  return Boolean(err && (err.timedOut || err.lastTimedOut || err.status === 504 || err.status === 408 || err.lastStatus === 504 || err.lastStatus === 408));
+}
+
 function computeMirrorCooldownMs(err, consecutiveFailures = 1) {
-  const retryAfterMs = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0
-    ? Math.min(OVERPASS_COOLDOWN_MAX_MS, err.retryAfterMs)
-    : 0;
+  const rawRetryAfter = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : 0;
   const expFactor = 2 ** Math.max(0, consecutiveFailures - 1);
   if (err?.status === 429) {
-    return retryAfterMs || Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_MIRROR_COOLDOWN_MS * expFactor);
+    return Math.min(OVERPASS_COOLDOWN_MAX_MS, rawRetryAfter || OVERPASS_MIRROR_COOLDOWN_MS * expFactor);
   }
-  if (err?.timedOut) {
-    return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_TIMEOUT_COOLDOWN_MS * expFactor);
+  if (isTimeoutError(err)) {
+    const retryAfterTimeout = Math.min(OVERPASS_TIMEOUT_COOLDOWN_MAX_MS, rawRetryAfter);
+    return Math.max(retryAfterTimeout, Math.min(OVERPASS_TIMEOUT_COOLDOWN_MAX_MS, OVERPASS_TIMEOUT_COOLDOWN_MS * expFactor));
   }
   if (err?.status >= 500 && err?.status <= 599) {
-    return Math.max(retryAfterMs, Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_SERVER_COOLDOWN_MS * expFactor));
+    const retryAfterServer = Math.min(OVERPASS_TIMEOUT_COOLDOWN_MAX_MS, rawRetryAfter);
+    return Math.max(retryAfterServer, Math.min(OVERPASS_TIMEOUT_COOLDOWN_MAX_MS, OVERPASS_SERVER_COOLDOWN_MS * expFactor));
   }
   if (isConnectionRefusedError(err)) {
     return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_CONN_REFUSED_COOLDOWN_MS * expFactor);
@@ -1083,6 +1146,9 @@ export function recordOverpassFailure(state, endpoint, err, now = Date.now()) {
   state.failures.set(endpoint, nextFailures);
   const delayMs = computeMirrorCooldownMs(err, nextFailures);
   state.cooldownUntil.set(endpoint, now + delayMs);
+  if (state.lastFailureAt) {
+    state.lastFailureAt.set(endpoint, now);
+  }
   const idx = state.endpoints.indexOf(endpoint);
   if (idx >= 0 && state.endpoints.length > 0) {
     state.nextIndex = (idx + 1) % state.endpoints.length;
@@ -1090,36 +1156,74 @@ export function recordOverpassFailure(state, endpoint, err, now = Date.now()) {
   return delayMs;
 }
 
-export function recordOverpassSuccess(state, endpoint) {
+export function recordOverpassSuccess(state, endpoint, { onHealthy = null } = {}) {
   state.cooldownUntil.delete(endpoint);
+  if (state.lastFailureAt) state.lastFailureAt.delete(endpoint);
   state.failures.delete(endpoint);
   const idx = state.endpoints.indexOf(endpoint);
   if (idx >= 0) {
     state.nextIndex = idx;
+    if (typeof onHealthy === 'function') onHealthy(idx);
   }
 }
 
 export function resetOverpassMirrorState(state) {
   state.cooldownUntil.clear();
+  if (state.lastFailureAt) state.lastFailureAt.clear();
   state.failures.clear();
   state.nextIndex = 0;
 }
 
-function buildOverpassQuery(bbox, queryTimeoutSec = 15) {
-  const [w, s, e, n] = bbox;
-  return `[out:json][timeout:${queryTimeoutSec}];
+export function buildOverpassQuery(bbox, queryTimeoutSec = 12, maxSizeBytes = OVERPASS_MAXSIZE_BYTES) {
+  const [w, s, e, n] = bbox.map((v) => Number(v.toFixed(6)));
+  return `[out:json][timeout:${queryTimeoutSec}][maxsize:${maxSizeBytes}][bbox:${s},${w},${n},${e}];
 (
-  node["amenity"="waste_basket"](${s},${w},${n},${e});
-  node["amenity"="waste_disposal"](${s},${w},${n},${e});
-  node["amenity"="recycling"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="dog_excrement_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="dog_waste_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="pet_waste_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="waste_bags"](${s},${w},${n},${e});
-  node["vending"="excrement_bags"](${s},${w},${n},${e});
-  node["vending:excrement_bags"="yes"](${s},${w},${n},${e});
+  node["amenity"~"^(waste_basket|recycling|waste_disposal)$"];
+  node["vending"~"(^|;[ ]*)(dog_excrement_bags|dog_waste_bags|pet_waste_bags|waste_bags|excrement_bags)([ ]*;|$)"];
+  node["vending:excrement_bags"="yes"];
 );
 out body qt;`;
+}
+
+export function buildCenterSubBox(bbox, targetSizeDeg = ADAPTIVE_SUBBOX_DEG, centerLngLat = null) {
+  if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) return null;
+  const [w, s, e, n] = bbox;
+  const lonSpan = e - w;
+  const latSpan = n - s;
+  if (Math.max(lonSpan, latSpan) <= targetSizeDeg + 1e-9) return null;
+  const halfLon = Math.min(targetSizeDeg / 2, lonSpan / 2);
+  const halfLat = Math.min(targetSizeDeg / 2, latSpan / 2);
+  let cx = (w + e) / 2;
+  let cy = (s + n) / 2;
+  if (Array.isArray(centerLngLat) && centerLngLat.length >= 2 && Number.isFinite(centerLngLat[0]) && Number.isFinite(centerLngLat[1])) {
+    if (centerLngLat[0] >= w && centerLngLat[0] <= e && centerLngLat[1] >= s && centerLngLat[1] <= n) {
+      cx = centerLngLat[0];
+      cy = centerLngLat[1];
+    }
+  }
+  cx = Math.max(w + halfLon, Math.min(e - halfLon, cx));
+  cy = Math.max(s + halfLat, Math.min(n - halfLat, cy));
+  return [
+    Math.max(-180, cx - halfLon),
+    Math.max(-85, cy - halfLat),
+    Math.min(180, cx + halfLon),
+    Math.min(85, cy + halfLat)
+  ];
+}
+
+export function computeAdaptiveRetryCell(cell, err, centerLngLat = null, subBoxSizeDeg = ADAPTIVE_SUBBOX_DEG) {
+  if (!cell || !Array.isArray(cell.bbox)) return null;
+  const retries = cell.retries || 0;
+  if (isTimeoutError(err) && !cell.isSubBox) {
+    const subBox = buildCenterSubBox(cell.bbox, subBoxSizeDeg, centerLngLat);
+    if (subBox) {
+      return { ...cell, bbox: subBox, isSubBox: true, retries: retries + 1 };
+    }
+  }
+  if (err?.allMirrorsUnavailable && retries < 1) {
+    return { ...cell, retries: retries + 1 };
+  }
+  return null;
 }
 
 function makeAbortError() {
@@ -1136,7 +1240,8 @@ export async function fetchOverpassWithFailover(
     fetchImpl = fetch,
     timeoutMs = OVERPASS_TIMEOUT_MS,
     isOnline = () => (typeof navigator === 'undefined' || navigator.onLine !== false),
-    nowFn = Date.now
+    nowFn = Date.now,
+    onHealthy = null
   } = {}
 ) {
   if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) {
@@ -1225,7 +1330,7 @@ export async function fetchOverpassWithFailover(
         timeoutErr.timedOut = true;
         throw timeoutErr;
       }
-      recordOverpassSuccess(state, endpoint);
+      recordOverpassSuccess(state, endpoint, { onHealthy });
       return (data?.elements || [])
         .filter((el) => el.type === 'node' && Number.isFinite(el.lat) && Number.isFinite(el.lon))
         .map((el) => ({
@@ -1562,12 +1667,24 @@ function initApp() {
   let updatingPopup = false;
   const SHOW_GEO_LINKS = shouldShowGeoLink();
 
+  function getSafeSessionStorage() {
+    try {
+      return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
   const queueState = createQueueState();
   const COMPLETED_CELLS = queueState.completedCells;
-  const overpassMirrorState = createOverpassMirrorState();
+  const overpassMirrorState = createOverpassMirrorState(
+    OVERPASS_ENDPOINTS,
+    loadStickyMirrorIndex(getSafeSessionStorage(), OVERPASS_ENDPOINTS.length)
+  );
   let CONSECUTIVE_FAILURES = 0;
   let BACKOFF_UNTIL_MS = 0;
   let lastOverpassFailureKind = null;
+  let overpassFailureState = null;
   let backoffRetryTimer = null;
   let LAST_ZOOM_HINT_TS = 0;
   const GEOCODE_CACHE = new Map();
@@ -1591,16 +1708,65 @@ function initApp() {
     }
   }
 
-  function setStatus(msg, { clearAfterMs = 0 } = {}) {
+  function hasVisibleBinsInViewport() {
+    if (!ALL_FEATURES.length) return false;
+    const bounds = typeof getViewportBoundsObj === 'function' ? getViewportBoundsObj() : null;
+    if (!bounds) return false;
+    return countByCategoryInBounds(ALL_FEATURES, bounds).all > 0;
+  }
+
+  function renderStatusContent(msg, showRetry = false) {
+    STATUS.textContent = '';
+    if (!msg) {
+      STATUS.classList.remove('status-has-action');
+      return;
+    }
+    if (!showRetry) {
+      STATUS.classList.remove('status-has-action');
+      STATUS.textContent = msg;
+      return;
+    }
+    STATUS.classList.add('status-has-action');
+    const textSpan = document.createElement('span');
+    textSpan.className = 'status-text';
+    textSpan.textContent = msg;
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'inline-link-btn status-retry-btn';
+    retryBtn.setAttribute('aria-label', 'Retry loading bins');
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', () => {
+      retryViewportNow();
+    });
+    STATUS.appendChild(textSpan);
+    STATUS.appendChild(retryBtn);
+  }
+
+  function restorePersistentFailureStatus() {
+    if (!overpassFailureState || hasVisibleBinsInViewport()) return false;
+    const remainingMs = Math.max(0, BACKOFF_UNTIL_MS - Date.now());
+    const msg = remainingMs > 0
+      ? formatOverpassBackoffMessage(overpassFailureState.kind, remainingMs)
+      : overpassFailureState.message;
+    renderStatusContent(msg, true);
+    return true;
+  }
+
+  function setStatus(msg, { clearAfterMs = 0, showRetry = false, force = false } = {}) {
     if (statusTimer) {
       clearTimeout(statusTimer);
       statusTimer = null;
     }
-    STATUS.textContent = msg;
+    if (!msg && !force && !showRetry && restorePersistentFailureStatus()) {
+      return;
+    }
+    renderStatusContent(msg, showRetry);
     if (clearAfterMs > 0 && msg) {
       statusTimer = setTimeout(() => {
         statusTimer = null;
-        STATUS.textContent = '';
+        if (!restorePersistentFailureStatus()) {
+          renderStatusContent('', false);
+        }
       }, clearAfterMs);
     }
   }
@@ -1958,6 +2124,7 @@ function initApp() {
       BACKOFF_UNTIL_MS = 0;
       CONSECUTIVE_FAILURES = 0;
       lastOverpassFailureKind = null;
+      overpassFailureState = null;
     }
     ALL_FEATURES = [];
     COMPLETED_CELLS.clear();
@@ -2007,9 +2174,11 @@ function initApp() {
     const remainingBackoffMs = Math.max(0, BACKOFF_UNTIL_MS - Date.now());
     const willReload = clearGen === queueState.generation && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM;
     if (willReload && remainingBackoffMs > 0) {
-      setStatus(`${msg} ${formatOverpassBackoffMessage(lastOverpassFailureKind, remainingBackoffMs)}`, { clearAfterMs: 0 });
+      const retryMsg = formatOverpassBackoffMessage(lastOverpassFailureKind, remainingBackoffMs);
+      overpassFailureState = { kind: lastOverpassFailureKind || 'failed', message: retryMsg };
+      setStatus(`${msg} ${retryMsg}`, { clearAfterMs: 0, showRetry: true });
     } else {
-      setStatus(msg, { clearAfterMs: 3200 });
+      setStatus(msg, { clearAfterMs: 3200, force: true });
     }
 
     if (willReload) {
@@ -2042,6 +2211,9 @@ function initApp() {
     if (!bounds) return [];
     const sw = bounds.getSouthWest();
     const ne = bounds.getNorthEast();
+    const effCenter = Array.isArray(centerLngLat) && centerLngLat.length >= 2
+      ? centerLngLat
+      : (bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : [(sw.lng + ne.lng) / 2, (sw.lat + ne.lat) / 2]);
     const lonStart = quantize(sw.lng);
     const lonEnd = quantize(ne.lng);
     const latStart = quantize(sw.lat);
@@ -2052,15 +2224,11 @@ function initApp() {
         const bbox = buildCellBounds(lonIndex, latIndex);
         const midLon = (bbox[0] + bbox[2]) / 2;
         const midLat = (bbox[1] + bbox[3]) / 2;
-        const dist = centerLngLat
-          ? (midLon - centerLngLat[0]) ** 2 + (midLat - centerLngLat[1]) ** 2
-          : 0;
+        const dist = (midLon - effCenter[0]) ** 2 + (midLat - effCenter[1]) ** 2;
         cells.push({ id: cellId(lonIndex, latIndex), bbox, dist });
       }
     }
-    if (centerLngLat) {
-      cells.sort((a, b) => a.dist - b.dist);
-    }
+    cells.sort((a, b) => a.dist - b.dist);
     return cells.slice(0, MAX_CELLS_PER_BATCH);
   }
 
@@ -2076,12 +2244,13 @@ function initApp() {
     const { merged, added } = mergeDedup(ALL_FEATURES, normalized);
     if (!added) return 0;
     ALL_FEATURES = merged;
+    overpassFailureState = null;
     queueState.lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
     saveCache();
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
-    setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600 });
+    setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
     return added;
   }
 
@@ -2113,15 +2282,66 @@ function initApp() {
     }, delayMs);
   }
 
+  function retryViewportNow() {
+    if (navigator.onLine === false) {
+      setStatus('Offline: showing cached bins.', { clearAfterMs: 3200, force: true });
+      return;
+    }
+    const now = Date.now();
+    const unlocked = relaxOverpassCooldownsForManualAction(overpassMirrorState, {
+      minElapsedMs: OVERPASS_MANUAL_RETRY_MIN_WAIT_MS,
+      now
+    });
+    if (!unlocked) {
+      const remainingMs = Math.max(1000, getEarliestOverpassRetryMs(overpassMirrorState, now));
+      BACKOFF_UNTIL_MS = now + remainingMs;
+      const msg = formatOverpassBackoffMessage(lastOverpassFailureKind || 'unavailable', remainingMs);
+      if (!hasVisibleBinsInViewport()) {
+        overpassFailureState = { kind: lastOverpassFailureKind || 'unavailable', message: msg };
+      }
+      setStatus(msg, { clearAfterMs: 0, showRetry: !hasVisibleBinsInViewport() });
+      scheduleBackoffRetry(remainingMs);
+      return;
+    }
+    if (backoffRetryTimer) {
+      clearTimeout(backoffRetryTimer);
+      backoffRetryTimer = null;
+    }
+    BACKOFF_UNTIL_MS = 0;
+    overpassFailureState = null;
+
+    if (queueState.queue.length > 0 && queueState.queue[0].isSubBox) {
+      processFetchQueue();
+      return;
+    }
+    const bounds = map.getBounds();
+    const center = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
+    const targetCells = cellsForBounds(bounds, center);
+    if (!targetCells.length) {
+      setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
+      return;
+    }
+    cancelPendingCells({ includeForced: true, abortActive: true });
+    // Only clear the viewport-center cell completion so cached bins remain intact.
+    COMPLETED_CELLS.delete(targetCells[0].id);
+    enqueueCells(targetCells, { prioritize: true, force: true });
+  }
+
   async function processFetchQueue() {
     if (queueState.activeToken || !queueState.queue.length) return;
 
     const now = Date.now();
     if (now < BACKOFF_UNTIL_MS) {
       const remainingMs = BACKOFF_UNTIL_MS - now;
-      if ((!ALL_FEATURES.length && !String(STATUS.textContent || '').includes('Retrying in')) || !STATUS.textContent) {
-        setStatus(formatOverpassBackoffMessage(lastOverpassFailureKind, remainingMs), {
-          clearAfterMs: ALL_FEATURES.length === 0 ? 0 : Math.min(8000, remainingMs + 1000)
+      const noBinsVisible = !hasVisibleBinsInViewport();
+      if ((noBinsVisible && !String(STATUS.textContent || '').includes('Retrying in')) || !STATUS.textContent) {
+        const msg = formatOverpassBackoffMessage(lastOverpassFailureKind, remainingMs);
+        if (noBinsVisible) {
+          overpassFailureState = { kind: lastOverpassFailureKind || 'failed', message: msg };
+        }
+        setStatus(msg, {
+          clearAfterMs: noBinsVisible ? 0 : Math.min(8000, remainingMs + 1000),
+          showRetry: noBinsVisible
         });
       }
       if (navigator.onLine !== false) {
@@ -2146,7 +2366,7 @@ function initApp() {
     const controller = new AbortController();
     const token = beginActiveCell(queueState, cell, controller);
     if (queueState.batchAdded === 0 && (Date.now() - queueState.lastAddedTs > 5000)) {
-      setStatus('Loading bins...');
+      setStatus('Loading bins...', { force: true });
     }
     let stale = false;
     let requeueCell = null;
@@ -2159,15 +2379,16 @@ function initApp() {
       CONSECUTIVE_FAILURES = 0;
       BACKOFF_UNTIL_MS = 0;
       lastOverpassFailureKind = null;
+      overpassFailureState = null;
       const added = integrateFeatures(features, 'Overpass', cell.id);
       queueState.batchAdded += added;
       COMPLETED_CELLS.set(cell.id, Date.now());
       if (!added) {
         saveCache();
         if (!queueState.queue.length && queueState.batchAdded === 0 && (Date.now() - queueState.lastAddedTs > 5000)) {
-          setStatus('No new bins found in this area.', { clearAfterMs: 2200 });
+          setStatus('No new bins found in this area.', { clearAfterMs: 2200, force: true });
         } else if (!queueState.queue.length && STATUS.textContent === 'Loading bins...') {
-          setStatus('', { clearAfterMs: 0 });
+          setStatus('', { clearAfterMs: 0, force: true });
         }
       }
       if (LAST_USER_LOCATION && added > 0) {
@@ -2185,7 +2406,7 @@ function initApp() {
       if (err?.name === 'AbortError' && !err.timedOut) {
         // Intentional cancellation on new search or far pan; proceed with queued cells.
       } else if (err?.offline || navigator.onLine === false) {
-        setStatus('Offline: showing cached bins.', { clearAfterMs: 3200 });
+        setStatus('Offline: showing cached bins.', { clearAfterMs: 3200, force: true });
         return;
       } else {
         if (shouldLogCellFetchError(err)) {
@@ -2194,13 +2415,18 @@ function initApp() {
         CONSECUTIVE_FAILURES += 1;
         const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : 0;
         const computedDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** (CONSECUTIVE_FAILURES - 1)));
-        const delayMs = err?.allMirrorsUnavailable
-          ? (retryAfterMs > 0 ? retryAfterMs : computedDelay)
-          : Math.max(computedDelay, retryAfterMs);
+        const delayMs = err?.allRateLimited && retryAfterMs > 0
+          ? Math.min(OVERPASS_COOLDOWN_MAX_MS, retryAfterMs)
+          : Math.min(
+              BACKOFF_MAX_MS,
+              err?.allMirrorsUnavailable
+                ? (retryAfterMs > 0 ? retryAfterMs : computedDelay)
+                : Math.max(computedDelay, retryAfterMs)
+            );
         BACKOFF_UNTIL_MS = Date.now() + delayMs;
         if (err?.allRateLimited || err?.status === 429) {
           lastOverpassFailureKind = 'rate_limit';
-        } else if (err?.timedOut || err?.lastTimedOut || err?.lastStatus === 504 || err?.lastStatus === 408) {
+        } else if (isTimeoutError(err)) {
           lastOverpassFailureKind = 'timeout';
         } else if (err?.coolingDown && lastOverpassFailureKind) {
           // Preserve the initial failure reason while mirrors cool down.
@@ -2209,12 +2435,20 @@ function initApp() {
         } else {
           lastOverpassFailureKind = 'failed';
         }
-        if (err?.allMirrorsUnavailable && !COMPLETED_CELLS.has(cell.id) && (cell.retries || 0) < 1) {
-          requeueCell = { ...cell, retries: (cell.retries || 0) + 1 };
+        if (!COMPLETED_CELLS.has(cell.id)) {
+          const viewCenter = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
+          requeueCell = computeAdaptiveRetryCell(cell, err, viewCenter);
         }
         const willRetry = Boolean((queueState.queue.length || requeueCell) && navigator.onLine !== false);
         const msg = formatOverpassBackoffMessage(lastOverpassFailureKind, delayMs);
-        setStatus(msg, { clearAfterMs: (willRetry && !ALL_FEATURES.length) ? 0 : Math.min(12000, delayMs + 1000) });
+        const noBinsVisible = !hasVisibleBinsInViewport();
+        if (noBinsVisible) {
+          overpassFailureState = { kind: lastOverpassFailureKind, message: msg };
+          setStatus(msg, { clearAfterMs: 0, showRetry: true });
+        } else {
+          overpassFailureState = null;
+          setStatus(msg, { clearAfterMs: Math.min(12000, delayMs + 1000) });
+        }
         if (willRetry) {
           scheduleBackoffRetry(delayMs);
         }
@@ -2258,7 +2492,11 @@ function initApp() {
   }
 
   function fetchOverpassBBox(bbox, controller = new AbortController()) {
-    return fetchOverpassWithFailover(bbox, { state: overpassMirrorState, controller });
+    return fetchOverpassWithFailover(bbox, {
+      state: overpassMirrorState,
+      controller,
+      onHealthy: (idx) => saveStickyMirrorIndex(getSafeSessionStorage(), idx)
+    });
   }
 
   function findNearestBin(originLngLat, filter = ACTIVE_FILTER) {
@@ -3195,6 +3433,16 @@ function initApp() {
     const duration = prefersReducedMotion() ? 0 : 700;
     const targetMaxZoom = Math.min(16, map.getMaxZoom());
 
+    if (relaxOverpassCooldownsForManualAction(overpassMirrorState, { minElapsedMs: OVERPASS_MANUAL_RETRY_MIN_WAIT_MS })) {
+      if (backoffRetryTimer) {
+        clearTimeout(backoffRetryTimer);
+        backoffRetryTimer = null;
+      }
+      BACKOFF_UNTIL_MS = 0;
+    }
+
+    setStatus(`Showing: ${place.name}`, { clearAfterMs: 2800 });
+
     if (place.bounds) {
       const [[west, south], [east, north]] = place.bounds;
       const spanOk = Math.abs(east - west) <= MAX_GEOCODE_BOUNDS_SPAN_DEG &&
@@ -3209,8 +3457,6 @@ function initApp() {
       replaceSearchCells(compactBoundsAround(place.center), place.center);
       map.easeTo({ center: place.center, zoom: zoomTarget, duration });
     }
-
-    setStatus(`Showing: ${place.name}`, { clearAfterMs: 2800 });
   }
 
   function commitSuggestion(index) {
@@ -3616,6 +3862,12 @@ function initApp() {
       updateFilterCounts();
       if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
         renderNearestPanel();
+      }
+      if (overpassFailureState && hasVisibleBinsInViewport()) {
+        overpassFailureState = null;
+        if (STATUS.classList.contains('status-has-action')) {
+          setStatus('', { clearAfterMs: 0, force: true });
+        }
       }
       if (moveendDebounceTimer) {
         clearTimeout(moveendDebounceTimer);

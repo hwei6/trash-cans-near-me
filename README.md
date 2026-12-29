@@ -37,7 +37,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## How It Works
 
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
-- **Dynamic data fetch**: At zoom level `>= 12`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`) for visible `0.1°` grid cells (max 6 cells per batch, serialized one at a time with debounced `moveend` triggers, client-side timeouts, per-mirror cooldowns and automatic failover on rate limits, server errors, timeouts, or network failures, and cancellation on new searches or far pans).
+- **Dynamic data fetch**: At zoom level `>= 12`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`) for visible `0.04°` grid cells (max 4 cells per batch, viewport center first, compact merged query with `[timeout:12]` and adaptive `0.02°` sub-box fallback on timeout/504, per-mirror cooldowns capped at `30s`–`60s`, sticky last-healthy mirror per tab, and a persistent Retry action when 0 bins are visible).
 - **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
 - **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
@@ -48,7 +48,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 
 ## Configuration (`main.js`)
 
-- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.1°`).
+- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.04°`).
 - `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `12`).
 - `LOCAL_PLACES`: Autocomplete presets (city name, tokens, coordinates, zoom).
 - `CATEGORY_META`: Marker colors and labels (mirrored in `styles.css`).
