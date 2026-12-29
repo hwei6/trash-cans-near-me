@@ -1,7 +1,6 @@
 export const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
-  'https://lz4.overpass-api.de/api/interpreter'
+  'https://overpass.private.coffee/api/interpreter'
 ];
 const GEOCODE_ENDPOINT = 'https://photon.komoot.io/api/';
 
@@ -20,18 +19,23 @@ const LEGACY_KEYS = [
 const CACHE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7;
 const MAX_CACHED_FEATURES = 8000;
 
-const FETCH_GRID_SIZE_DEG = 0.2;
-const MIN_FETCH_ZOOM = 11;
-const MAX_CELLS_PER_BATCH = 9;
-const SEARCH_CELL_RADIUS_DEG = 0.12;
+const FETCH_GRID_SIZE_DEG = 0.1;
+const MIN_FETCH_ZOOM = 12;
+const MAX_CELLS_PER_BATCH = 6;
+const SEARCH_CELL_RADIUS_DEG = 0.06;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
+const MOVEEND_DEBOUNCE_MS = 250;
 
-const OVERPASS_TIMEOUT_MS = 20000;
+const OVERPASS_TIMEOUT_MS = 12000;
 const OVERPASS_MIRROR_COOLDOWN_MS = 60000;
 const OVERPASS_NETWORK_COOLDOWN_MS = 45000;
+const OVERPASS_CONN_REFUSED_COOLDOWN_MS = 180000;
 const OVERPASS_TIMEOUT_COOLDOWN_MS = 30000;
 const OVERPASS_SERVER_COOLDOWN_MS = 30000;
 const OVERPASS_COOLDOWN_MAX_MS = 300000;
+const TILE_SLOW_MS = 6000;
+const TILE_HINT_COOLDOWN_MS = 15000;
+const TILE_SLOW_COOLDOWN_MS = 30000;
 const GEOCODE_TIMEOUT_MS = 10000;
 const GEOCODE_DEBOUNCE_MS = 350;
 const GEOCODE_MIN_CHARS = 3;
@@ -187,6 +191,50 @@ export function classifyFeature(props = {}) {
   if (amenity === 'recycling') return 'recycling';
   if (amenity === 'waste_basket') return 'trash';
   return 'other';
+}
+
+const COMPACT_TAG_KEYS = new Set([
+  '@id', '__cell', '__class', 'source',
+  'name', 'amenity', 'waste', 'waste:disposal',
+  'vending', 'operator', 'access', 'note', 'description', 'notes'
+]);
+
+export function compactProperties(rawProps = {}) {
+  const src = rawProps || {};
+  const cls = classifyFeature(src);
+  const out = {};
+  for (const [key, value] of Object.entries(src)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (COMPACT_TAG_KEYS.has(key)) {
+      out[key] = value;
+      continue;
+    }
+    if (key.startsWith('recycling:')) {
+      const lower = String(value).toLowerCase();
+      if (lower === 'yes' || lower === '1' || lower === 'true') {
+        out[key] = value;
+      }
+      continue;
+    }
+    if (key.startsWith('vending:')) {
+      const lower = String(value).toLowerCase();
+      if ((key.includes('excrement_bag') && (lower === 'yes' || lower === '1' || lower === 'true')) ||
+          BAG_VENDING_VALUES.has(lower)) {
+        out[key] = value;
+      }
+    }
+  }
+  out.__class = cls;
+  return out;
+}
+
+export function compactFeature(feature) {
+  if (!feature || typeof feature !== 'object') return feature;
+  return {
+    type: feature.type || 'Feature',
+    properties: compactProperties(feature.properties),
+    geometry: feature.geometry
+  };
 }
 
 export function featureKey(f) {
@@ -954,6 +1002,19 @@ export function getEarliestOverpassRetryMs(state, now = Date.now()) {
   return Number.isFinite(minWait) ? minWait : OVERPASS_NETWORK_COOLDOWN_MS;
 }
 
+function isConnectionRefusedError(err) {
+  if (!err) return false;
+  const detail = [err.message, err.code, err.cause?.code].filter(Boolean).join(' ');
+  return /connection[_ ]refused|econnrefused/i.test(detail);
+}
+
+function isNetworkFailureError(err) {
+  if (!err || Number(err.status) > 0) return false;
+  const detail = [err.message, err.code, err.cause?.code].filter(Boolean).join(' ');
+  return err.name === 'TypeError' ||
+    /failed to fetch|networkerror|load failed|connection[_ ]refused|econnrefused|fetch failed/i.test(detail);
+}
+
 export function isFailoverEligibleError(err) {
   if (!err) return false;
   if (err.name === 'AbortError' && !err.timedOut) return false;
@@ -963,9 +1024,24 @@ export function isFailoverEligibleError(err) {
   if (Number.isFinite(status) && status > 0) {
     return status === 429 || status === 404 || status === 408 || (status >= 500 && status <= 599);
   }
-  const detail = [err.message, err.code, err.cause?.code].filter(Boolean).join(' ');
-  return err.name === 'TypeError' ||
-    /failed to fetch|networkerror|load failed|connection[_ ]refused|econnrefused|fetch failed/i.test(detail);
+  return isNetworkFailureError(err);
+}
+
+export function isExpectedExhaustionError(err) {
+  if (!err) return false;
+  if (err.timedOut) return true;
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) {
+    return status === 429 || status === 504 || status === 408;
+  }
+  return isNetworkFailureError(err);
+}
+
+export function shouldLogCellFetchError(err) {
+  if (!err) return false;
+  if (err.name === 'AbortError' || err.offline) return false;
+  if (err.status === 429 || err.allRateLimited || err.allExpectedFailures || err.coolingDown) return false;
+  return true;
 }
 
 function computeMirrorCooldownMs(err, consecutiveFailures = 1) {
@@ -981,6 +1057,9 @@ function computeMirrorCooldownMs(err, consecutiveFailures = 1) {
   }
   if (err?.status >= 500 && err?.status <= 599) {
     return Math.max(retryAfterMs, Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_SERVER_COOLDOWN_MS * expFactor));
+  }
+  if (isConnectionRefusedError(err)) {
+    return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_CONN_REFUSED_COOLDOWN_MS * expFactor);
   }
   return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_NETWORK_COOLDOWN_MS * expFactor);
 }
@@ -1012,9 +1091,9 @@ export function resetOverpassMirrorState(state) {
   state.nextIndex = 0;
 }
 
-function buildOverpassQuery(bbox) {
+function buildOverpassQuery(bbox, queryTimeoutSec = 10) {
   const [w, s, e, n] = bbox;
-  return `[out:json][timeout:20];
+  return `[out:json][timeout:${queryTimeoutSec}];
 (
   node["amenity"="waste_basket"](${s},${w},${n},${e});
   node["amenity"="waste_disposal"](${s},${w},${n},${e});
@@ -1067,10 +1146,13 @@ export async function fetchOverpassWithFailover(
     throw coolErr;
   }
 
-  const body = new URLSearchParams({ data: buildOverpassQuery(bbox) });
+  // Keep server timeout slightly below client abort deadline so 504 returns cleanly.
+  const queryTimeoutSec = Math.max(5, Math.floor(timeoutMs / 1000) - 2);
+  const body = new URLSearchParams({ data: buildOverpassQuery(bbox, queryTimeoutSec) });
   let lastErr = null;
   let attempts = 0;
   let allRateLimited = true;
+  let allExpectedFailures = true;
 
   for (const endpoint of candidates) {
     if (controller.signal.aborted) {
@@ -1156,6 +1238,7 @@ export async function fetchOverpassWithFailover(
       }
       attempts += 1;
       if (err?.status !== 429) allRateLimited = false;
+      if (!isExpectedExhaustionError(err)) allExpectedFailures = false;
       recordOverpassFailure(state, endpoint, err, nowFn());
       lastErr = err;
     } finally {
@@ -1170,6 +1253,7 @@ export async function fetchOverpassWithFailover(
   exhaustedErr.lastStatus = lastErr?.status;
   exhaustedErr.lastTimedOut = Boolean(lastErr?.timedOut);
   exhaustedErr.allRateLimited = attempts > 0 && allRateLimited;
+  exhaustedErr.allExpectedFailures = attempts > 0 && allExpectedFailures;
   exhaustedErr.cause = lastErr;
   throw exhaustedErr;
 }
@@ -1250,15 +1334,20 @@ function isValidPointFeature(f) {
     coords[1] >= -90 && coords[1] <= 90;
 }
 
-function ensureClassified(features) {
+function ensureClassified(features, stats = null) {
   return (features || [])
     .filter(isValidPointFeature)
     .map((f) => {
-      const props = { ...(f.properties || {}) };
-      if (!props.__class || !CATEGORY_META[props.__class]) {
-        props.__class = classifyFeature(props);
+      const rawProps = f.properties || {};
+      const compacted = compactProperties(rawProps);
+      if (stats && Object.keys(rawProps).length !== Object.keys(compacted).length) {
+        stats.compacted += 1;
       }
-      return { ...f, properties: props };
+      return {
+        type: 'Feature',
+        properties: compacted,
+        geometry: f.geometry
+      };
     });
 }
 
@@ -1328,6 +1417,22 @@ export function isExpectedNetworkNoise(err, isOnline = true) {
   if (!isOnline) return true;
   if (err.status === 503 && msg.includes('offline')) return true;
   return false;
+}
+
+export function classifyTileError(event) {
+  if (!event) return null;
+  const err = event.error || event;
+  const status = Number(err?.status ?? event.status);
+  const url = String(err?.url || event.tile?.tileID || event.url || '');
+  const isOsm = event.sourceId === 'osm' || url.includes('tile.openstreetmap.org');
+  if (!isOsm && status !== 403 && status !== 429) return null;
+  if (status === 429) {
+    return { kind: 'rate_limit', message: 'Map tiles are rate limited. Showing cached tiles when available.' };
+  }
+  if (status === 403) {
+    return { kind: 'forbidden', message: 'Map tile server refused a request. Some tiles may not load.' };
+  }
+  return null;
 }
 
 export function shouldShowGeoLink(nav = (typeof navigator !== 'undefined' ? navigator : null), win = (typeof window !== 'undefined' ? window : null)) {
@@ -1421,6 +1526,10 @@ function initApp() {
   let suggestionHideTimer = null;
   let statusTimer = null;
   let lastErrorStatusTs = 0;
+  let lastTileHintTs = 0;
+  let lastSlowTileHintTs = 0;
+  let slowTileTimer = null;
+  let moveendDebounceTimer = null;
   let layoutSyncRaf = null;
   let layoutSyncTimer = null;
 
@@ -1511,8 +1620,9 @@ function initApp() {
         type: 'raster',
         tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
         tileSize: 256,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>',
-        maxzoom: 19
+        minzoom: 0,
+        maxzoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>'
       }
     },
     layers: [
@@ -1521,7 +1631,11 @@ function initApp() {
         type: 'raster',
         source: 'osm',
         minzoom: 0,
-        maxzoom: 19
+        // Layer maxzoom is exclusive in MapLibre; keep > 19 so z19 tiles over-zoom cleanly.
+        maxzoom: 22,
+        paint: {
+          'raster-fade-duration': 150
+        }
       }
     ]
   };
@@ -1533,7 +1647,7 @@ function initApp() {
       style: MAP_STYLE,
       center: US_DEFAULT_BIAS,
       zoom: 4.4,
-      maxZoom: 19,
+      maxZoom: 20,
       minZoom: 3,
       attributionControl: false
     });
@@ -1550,6 +1664,35 @@ function initApp() {
   map.addControl(new maplibregl.FullscreenControl(), 'top-right');
   map.addControl(scaleControl, 'top-left');
 
+  function clearSlowTileTimer() {
+    if (slowTileTimer) {
+      clearTimeout(slowTileTimer);
+      slowTileTimer = null;
+    }
+    if (STATUS && STATUS.textContent === 'Map tiles are loading slowly...') {
+      setStatus('', { clearAfterMs: 0 });
+    }
+  }
+
+  map.on('sourcedataloading', (e) => {
+    if (e?.sourceId !== 'osm' || !e?.tile || navigator.onLine === false) return;
+    if (slowTileTimer || (Date.now() - lastSlowTileHintTs < TILE_SLOW_COOLDOWN_MS)) return;
+    slowTileTimer = setTimeout(() => {
+      slowTileTimer = null;
+      if (navigator.onLine === false) return;
+      lastSlowTileHintTs = Date.now();
+      if (!STATUS.textContent || STATUS.textContent === 'Map tiles are loading slowly...') {
+        setStatus('Map tiles are loading slowly...', { clearAfterMs: 4500 });
+      }
+    }, TILE_SLOW_MS);
+  });
+
+  map.on('sourcedata', (e) => {
+    if (e?.sourceId === 'osm' && e?.isSourceLoaded) {
+      clearSlowTileTimer();
+    }
+  });
+
   map.on('styleimagemissing', (e) => {
     const prefix = 'cluster-count:';
     if (!e?.id || !e.id.startsWith(prefix) || map.hasImage(e.id)) return;
@@ -1561,7 +1704,19 @@ function initApp() {
 
   map.on('error', (e) => {
     const err = e?.error || e;
-    if (isExpectedNetworkNoise(err, navigator.onLine !== false)) return;
+    if (isExpectedNetworkNoise(err, navigator.onLine !== false)) {
+      clearSlowTileTimer();
+      return;
+    }
+    const tileIssue = classifyTileError(e);
+    if (tileIssue) {
+      clearSlowTileTimer();
+      if (Date.now() - lastTileHintTs > TILE_HINT_COOLDOWN_MS) {
+        lastTileHintTs = Date.now();
+        setStatus(tileIssue.message, { clearAfterMs: 4500 });
+      }
+      return;
+    }
     console.warn('Map error', err);
     if (Date.now() - lastErrorStatusTs > 10000) {
       lastErrorStatusTs = Date.now();
@@ -1670,16 +1825,25 @@ function initApp() {
       trimFeaturesToBudget();
       writeCachePayload();
     } catch (err) {
-      try {
-        const sortedCells = [...COMPLETED_CELLS.entries()].sort((a, b) => a[1] - b[1]);
-        const dropCount = Math.ceil(sortedCells.length / 2);
-        const dropIds = new Set(sortedCells.slice(0, dropCount).map(([id]) => id));
-        dropIds.forEach((id) => COMPLETED_CELLS.delete(id));
-        ALL_FEATURES = ALL_FEATURES.filter((f) => !dropIds.has(f.properties?.__cell));
-        writeCachePayload();
-      } catch (retryErr) {
-        console.warn('Cache write failed', err, retryErr);
+      if (err?.name === 'SecurityError') {
+        console.warn('Cache write failed', err);
+        return;
       }
+      let lastErr = err;
+      for (let attempt = 0; attempt < 3 && COMPLETED_CELLS.size > 0; attempt++) {
+        try {
+          const sortedCells = [...COMPLETED_CELLS.entries()].sort((a, b) => a[1] - b[1]);
+          const dropCount = Math.max(1, Math.ceil(sortedCells.length / 2));
+          const dropIds = new Set(sortedCells.slice(0, dropCount).map(([id]) => id));
+          dropIds.forEach((id) => COMPLETED_CELLS.delete(id));
+          ALL_FEATURES = ALL_FEATURES.filter((f) => !dropIds.has(f.properties?.__cell));
+          writeCachePayload();
+          return;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+      console.warn('Cache write failed', err, lastErr);
     }
   }
 
@@ -1688,27 +1852,28 @@ function initApp() {
       clearLegacyKeys();
       const rawCells = localStorage.getItem(LS_CELLS_KEY);
       const rawFeatures = localStorage.getItem(LS_FEATURES_KEY);
-      if (!rawCells || !rawFeatures) return;
+      if (!rawCells || !rawFeatures) return false;
 
       const parsedCells = JSON.parse(rawCells);
       const parsedFeatures = JSON.parse(rawFeatures);
       if (!Array.isArray(parsedFeatures)) {
         localStorage.removeItem(LS_FEATURES_KEY);
         localStorage.removeItem(LS_CELLS_KEY);
-        return;
+        return false;
       }
 
       const { activeCells, expiredIds } = pruneExpiredCells(parsedCells, Date.now(), CACHE_MAX_AGE_MS);
       COMPLETED_CELLS.clear();
       Object.entries(activeCells).forEach(([id, ts]) => COMPLETED_CELLS.set(id, ts));
 
-      ALL_FEATURES = ensureClassified(parsedFeatures).filter((f) => {
+      const stats = { compacted: 0 };
+      ALL_FEATURES = ensureClassified(parsedFeatures, stats).filter((f) => {
         const cell = f.properties?.__cell;
         if (!cell) return false;
         return !expiredIds.has(cell) && COMPLETED_CELLS.has(cell);
       });
 
-      if (expiredIds.size > 0 || ALL_FEATURES.length !== parsedFeatures.length) {
+      if (expiredIds.size > 0 || ALL_FEATURES.length !== parsedFeatures.length || stats.compacted > 0) {
         saveCache();
       }
 
@@ -1718,17 +1883,23 @@ function initApp() {
       if (ALL_FEATURES.length) {
         setStatus(`Loaded ${ALL_FEATURES.length} cached bins.`, { clearAfterMs: 2600 });
       }
+      return true;
     } catch (err) {
       console.warn('Cache restore failed', err);
       localStorage.removeItem(LS_FEATURES_KEY);
       localStorage.removeItem(LS_CELLS_KEY);
       COMPLETED_CELLS.clear();
       ALL_FEATURES = [];
+      return false;
     }
   }
 
   async function clearCachedData() {
     queueState.generation += 1;
+    if (moveendDebounceTimer) {
+      clearTimeout(moveendDebounceTimer);
+      moveendDebounceTimer = null;
+    }
     cancelPendingCells({ includeForced: true, abortActive: true });
     if (backoffRetryTimer) {
       clearTimeout(backoffRetryTimer);
@@ -1862,6 +2033,10 @@ function initApp() {
   }
 
   function replaceSearchCells(fetchBounds, center) {
+    if (moveendDebounceTimer) {
+      clearTimeout(moveendDebounceTimer);
+      moveendDebounceTimer = null;
+    }
     const targetCells = cellsForBounds(fetchBounds, center);
     const keepCellIds = new Set(targetCells.map((c) => c.id));
     cancelPendingCells({ includeForced: true, abortActive: true, keepCellIds });
@@ -1944,11 +2119,7 @@ function initApp() {
         setStatus('Offline: showing cached bins.', { clearAfterMs: 3200 });
         return;
       } else {
-        const suppressWarn = err?.status === 429 ||
-          err?.name === 'AbortError' ||
-          err?.allRateLimited ||
-          err?.coolingDown;
-        if (!suppressWarn) {
+        if (shouldLogCellFetchError(err)) {
           console.warn('Cell fetch failed', err);
         }
         CONSECUTIVE_FAILURES += 1;
@@ -3181,30 +3352,38 @@ function initApp() {
 
   map.on('load', () => {
     addSourcesAndLayers();
-    restoreCache();
-    applyFilterToSource(ACTIVE_FILTER);
-    updateFilterCounts();
+    const restored = restoreCache();
+    if (!restored) {
+      applyFilterToSource(ACTIVE_FILTER);
+      updateFilterCounts();
+    }
     queueCellsForBounds(map.getBounds(), { prioritize: true });
     if (!ALL_FEATURES.length) {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
     }
     map.on('moveend', () => {
-      const bounds = getViewportBoundsObj();
-      if (bounds) {
-        const keepBounds = [
-          bounds.west - FETCH_GRID_SIZE_DEG,
-          bounds.south - FETCH_GRID_SIZE_DEG,
-          bounds.east + FETCH_GRID_SIZE_DEG,
-          bounds.north + FETCH_GRID_SIZE_DEG
-        ];
-        cancelPendingCells({ includeForced: false, keepBounds });
-      }
-      queueCellsForBounds(map.getBounds(), { prioritize: true });
-      processFetchQueue();
       updateFilterCounts();
       if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
         renderNearestPanel();
       }
+      if (moveendDebounceTimer) {
+        clearTimeout(moveendDebounceTimer);
+      }
+      moveendDebounceTimer = setTimeout(() => {
+        moveendDebounceTimer = null;
+        const bounds = getViewportBoundsObj();
+        if (bounds) {
+          const keepBounds = [
+            bounds.west - FETCH_GRID_SIZE_DEG,
+            bounds.south - FETCH_GRID_SIZE_DEG,
+            bounds.east + FETCH_GRID_SIZE_DEG,
+            bounds.north + FETCH_GRID_SIZE_DEG
+          ];
+          cancelPendingCells({ includeForced: false, keepBounds });
+        }
+        queueCellsForBounds(map.getBounds(), { prioritize: true });
+        processFetchQueue();
+      }, MOVEEND_DEBOUNCE_MS);
     });
   });
 }

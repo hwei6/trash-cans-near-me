@@ -37,19 +37,19 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## How It Works
 
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
-- **Dynamic data fetch**: At zoom level `>= 11`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`, `lz4.overpass-api.de`) for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, per-mirror cooldowns and automatic failover on rate limits, server errors, timeouts, or network failures, and cancellation on new searches or far pans).
+- **Dynamic data fetch**: At zoom level `>= 12`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`) for visible `0.1°` grid cells (max 6 cells per batch, serialized one at a time with debounced `moveend` triggers, client-side timeouts, per-mirror cooldowns and automatic failover on rate limits, server errors, timeouts, or network failures, and cancellation on new searches or far pans).
 - **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
 - **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
 - **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
-- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
+- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, passive LRU caching for map tiles (never caching error responses), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
 
 ---
 
 ## Configuration (`main.js`)
 
-- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.2°`).
-- `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `11`).
+- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.1°`).
+- `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `12`).
 - `LOCAL_PLACES`: Autocomplete presets (city name, tokens, coordinates, zoom).
 - `CATEGORY_META`: Marker colors and labels (mirrored in `styles.css`).
 - `CACHE_MAX_AGE_MS`: Per-cell `localStorage` cache lifetime (default 7 days).

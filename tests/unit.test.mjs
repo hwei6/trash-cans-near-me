@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   CATEGORY_META,
   classifyFeature,
+  compactProperties,
+  compactFeature,
   featureKey,
   mergeDedup,
   escapeHtml,
@@ -22,6 +24,7 @@ import {
   countByCategoryInBounds,
   filterAndSortNearest,
   isExpectedNetworkNoise,
+  classifyTileError,
   shouldShowGeoLink,
   buildWalkingDirectionsUrl,
   bboxesIntersect,
@@ -36,6 +39,8 @@ import {
   getAvailableOverpassMirrors,
   getEarliestOverpassRetryMs,
   isFailoverEligibleError,
+  isExpectedExhaustionError,
+  shouldLogCellFetchError,
   recordOverpassFailure,
   recordOverpassSuccess,
   resetOverpassMirrorState,
@@ -476,45 +481,42 @@ test('dedupeSuggestions keeps distinct nearby branches with different addresses'
 test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => {
   assert.deepEqual(OVERPASS_ENDPOINTS, [
     'https://overpass-api.de/api/interpreter',
-    'https://overpass.private.coffee/api/interpreter',
-    'https://lz4.overpass-api.de/api/interpreter'
+    'https://overpass.private.coffee/api/interpreter'
   ]);
 
-  const state = createOverpassMirrorState();
+  const endpoints = ['https://m1.example/api', 'https://m2.example/api', 'https://m3.example/api'];
+  const state = createOverpassMirrorState(endpoints);
   const t0 = 100000;
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
   assert.equal(getEarliestOverpassRetryMs(state, t0), 0);
 
   // 429 honors Retry-After and rotates starting mirror.
-  const d1 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[0], { status: 429, retryAfterMs: 12000 }, t0);
+  const d1 = recordOverpassFailure(state, endpoints[0], { status: 429, retryAfterMs: 12000 }, t0);
   assert.equal(d1, 12000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [
-    OVERPASS_ENDPOINTS[1],
-    OVERPASS_ENDPOINTS[2]
-  ]);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[1], endpoints[2]]);
 
-  // Network refusal cools down mirror 2; only mirror 3 stays eligible.
+  // Connection refusal applies the longer initial cooldown (180s).
   const connErr = new TypeError('Failed to fetch');
   connErr.cause = { code: 'ECONNREFUSED' };
-  const d2 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[1], connErr, t0);
-  assert.equal(d2, 45000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [OVERPASS_ENDPOINTS[2]]);
+  const d2 = recordOverpassFailure(state, endpoints[1], connErr, t0);
+  assert.equal(d2, 180000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[2]]);
 
   // Mirror 3 timeout puts all mirrors on cooldown; earliest retry equals mirror 1's Retry-After.
-  const d3 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[2], { name: 'AbortError', timedOut: true }, t0);
+  const d3 = recordOverpassFailure(state, endpoints[2], { name: 'AbortError', timedOut: true }, t0);
   assert.equal(d3, 30000);
   assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), []);
   assert.equal(getEarliestOverpassRetryMs(state, t0 + 5000), 7000);
 
   // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking.
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [OVERPASS_ENDPOINTS[0]]);
-  recordOverpassSuccess(state, OVERPASS_ENDPOINTS[0]);
-  assert.equal(state.failures.has(OVERPASS_ENDPOINTS[0]), false);
-  assert.equal(state.cooldownUntil.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [endpoints[0]]);
+  recordOverpassSuccess(state, endpoints[0]);
+  assert.equal(state.failures.has(endpoints[0]), false);
+  assert.equal(state.cooldownUntil.has(endpoints[0]), false);
 
   resetOverpassMirrorState(state);
   assert.equal(state.nextIndex, 0);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
 
   assert.equal(isFailoverEligibleError({ status: 429 }), true);
   assert.equal(isFailoverEligibleError({ status: 503 }), true);
@@ -523,9 +525,27 @@ test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => 
   assert.equal(isFailoverEligibleError({ name: 'AbortError', timedOut: true }), true);
   assert.equal(isFailoverEligibleError({ message: 'net::ERR_CONNECTION_REFUSED' }), true);
   assert.equal(isFailoverEligibleError({ isInvalidPayload: true }), true);
+
+  assert.equal(isExpectedExhaustionError({ status: 429 }), true);
+  assert.equal(isExpectedExhaustionError({ status: 504 }), true);
+  assert.equal(isExpectedExhaustionError({ status: 408 }), true);
+  assert.equal(isExpectedExhaustionError({ name: 'AbortError', timedOut: true }), true);
+  assert.equal(isExpectedExhaustionError({ message: 'net::ERR_CONNECTION_REFUSED' }), true);
+  assert.equal(isExpectedExhaustionError({ status: 500 }), false);
+  assert.equal(isExpectedExhaustionError({ status: 400 }), false);
+
+  assert.equal(shouldLogCellFetchError({ status: 429 }), false);
+  assert.equal(shouldLogCellFetchError({ name: 'AbortError' }), false);
+  assert.equal(shouldLogCellFetchError({ offline: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allRateLimited: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allExpectedFailures: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, coolingDown: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allRateLimited: false, allExpectedFailures: false }), true);
+  assert.equal(shouldLogCellFetchError({ status: 400 }), true);
+  assert.equal(shouldLogCellFetchError({ status: 500 }), true);
 });
 
-test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offline/abort/all-cooling', async () => {
+test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses expected exhaustions', async () => {
   const bbox = [-71.1, 42.3, -71.0, 42.4];
   const makeOk = (id, lat, lon) => ({
     ok: true,
@@ -540,24 +560,28 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
   });
 
   // Failover: 429 on mirror 1, ERR_CONNECTION_REFUSED on mirror 2, success on mirror 3.
+  const mirrors = ['https://m1.example/api', 'https://m2.example/api', 'https://m3.example/api'];
   let now = 500000;
-  const state = createOverpassMirrorState();
+  const state = createOverpassMirrorState(mirrors);
   const seen = [];
+  let capturedBody = '';
   const features = await fetchOverpassWithFailover(bbox, {
     state,
+    timeoutMs: 12000,
     nowFn: () => now,
     isOnline: () => true,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       seen.push(url);
-      if (url === OVERPASS_ENDPOINTS[0]) return makeStatus(429, 20);
-      if (url === OVERPASS_ENDPOINTS[1]) {
-        const err = new TypeError('ERR_CONNECTION_REFUSED');
-        throw err;
+      capturedBody = String(init?.body || '');
+      if (url === mirrors[0]) return makeStatus(429, 20);
+      if (url === mirrors[1]) {
+        throw new TypeError('ERR_CONNECTION_REFUSED');
       }
       return makeOk(77, 42.3601, -71.0572);
     }
   });
-  assert.deepEqual(seen, OVERPASS_ENDPOINTS);
+  assert.deepEqual(seen, mirrors);
+  assert.ok(decodeURIComponent(capturedBody).includes('[timeout:10]'), capturedBody);
   assert.equal(features.length, 1);
   assert.equal(features[0].properties['@id'], 'node/77');
 
@@ -572,7 +596,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
       return makeOk(78, 42.3602, -71.0573);
     }
   });
-  assert.deepEqual(seen2, [OVERPASS_ENDPOINTS[2]]);
+  assert.deepEqual(seen2, [mirrors[2]]);
 
   // Timeout on mirror 1 fails over to mirror 2 without aborting parent controller.
   const timeoutState = createOverpassMirrorState();
@@ -599,6 +623,35 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
   assert.deepEqual(timeoutCalls, [OVERPASS_ENDPOINTS[0], OVERPASS_ENDPOINTS[1]]);
   assert.equal(timeoutRes[0].properties['@id'], 'node/88');
 
+  // Mixed 429 + 504 exhaustion is marked allExpectedFailures so console warning is suppressed.
+  const expectedState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: expectedState,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async (url) => url === OVERPASS_ENDPOINTS[0] ? makeStatus(429, 10) : makeStatus(504)
+    }),
+    (err) => err.allMirrorsUnavailable === true &&
+      err.allRateLimited === false &&
+      err.allExpectedFailures === true &&
+      shouldLogCellFetchError(err) === false
+  );
+
+  // Exhaustion containing HTTP 500 remains loggable.
+  const serverErrState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: serverErrState,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async (url) => url === OVERPASS_ENDPOINTS[0] ? makeStatus(429, 10) : makeStatus(500)
+    }),
+    (err) => err.allMirrorsUnavailable === true &&
+      err.allExpectedFailures === false &&
+      shouldLogCellFetchError(err) === true
+  );
+
   // All mirrors returning 429 yields allMirrorsUnavailable + allRateLimited + shortest Retry-After.
   const rlState = createOverpassMirrorState();
   await assert.rejects(
@@ -608,7 +661,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
       isOnline: () => true,
       fetchImpl: async (url) => makeStatus(429, url === OVERPASS_ENDPOINTS[1] ? 10 : 60)
     }),
-    (err) => err.allMirrorsUnavailable === true && err.allRateLimited === true && err.retryAfterMs === 10000
+    (err) => err.allMirrorsUnavailable === true && err.allRateLimited === true && err.allExpectedFailures === true && err.retryAfterMs === 10000
   );
 
   // Calling again while all mirrors are cooling down makes zero network calls.
@@ -675,7 +728,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
         return makeStatus(400);
       }
     }),
-    (err) => err.status === 400
+    (err) => err.status === 400 && shouldLogCellFetchError(err) === true
   );
   assert.deepEqual(badCalls, [OVERPASS_ENDPOINTS[0]]);
   assert.equal(badState.cooldownUntil.size, 0);
@@ -685,4 +738,62 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
     buildWalkingDirectionsUrl(42.3601, -71.0572),
     'https://www.google.com/maps/dir/?api=1&destination=42.3601,-71.0572&travelmode=walking'
   );
+});
+
+test('compactProperties whitelists rendered tags and keeps legacy classification compatible', () => {
+  const raw = {
+    '@id': 'node/555',
+    __cell: '-711:423',
+    source: 'OpenStreetMap',
+    name: 'Park Bin',
+    amenity: 'recycling',
+    operator: 'City DPW',
+    access: 'yes',
+    note: 'Near fountain',
+    'recycling:cans': 'yes',
+    'recycling:plastic_bottles': '1',
+    'recycling:glass_bottles': 'no',
+    'vending:excrement_bags': 'no',
+    check_date: '2026-01-01',
+    'survey:date': '2025-12-10',
+    'addr:street': 'Main St',
+    colour: 'green',
+    material: 'metal',
+    'brand:wikidata': 'Q12345',
+    empty_tag: ''
+  };
+  const compacted = compactProperties(raw);
+  assert.deepEqual(compacted, {
+    '@id': 'node/555',
+    __cell: '-711:423',
+    __class: 'recycling',
+    source: 'OpenStreetMap',
+    name: 'Park Bin',
+    amenity: 'recycling',
+    operator: 'City DPW',
+    access: 'yes',
+    note: 'Near fountain',
+    'recycling:cans': 'yes',
+    'recycling:plastic_bottles': '1'
+  });
+
+  // Legacy feature classified from a non-whitelisted category tag preserves __class.
+  const legacy = compactFeature({
+    type: 'Feature',
+    properties: { '@id': 'node/9', __cell: '0:0', category: 'bag', colour: 'pink', 'vending:excrement_bags': 'yes' },
+    geometry: { type: 'Point', coordinates: [-71.05, 42.36] }
+  });
+  assert.equal(legacy.properties.__class, 'bag');
+  assert.equal(legacy.properties['vending:excrement_bags'], 'yes');
+  assert.equal(legacy.properties.colour, undefined);
+  assert.equal(legacy.properties.category, undefined);
+  assert.deepEqual(legacy.geometry.coordinates, [-71.05, 42.36]);
+});
+
+test('classifyTileError classifies OSM 429 and 403 tile responses only', () => {
+  assert.equal(classifyTileError({ sourceId: 'osm', error: { status: 429 } }).kind, 'rate_limit');
+  assert.equal(classifyTileError({ error: { status: 403, url: 'https://tile.openstreetmap.org/14/1/2.png' } }).kind, 'forbidden');
+  assert.equal(classifyTileError({ sourceId: 'bins', error: { status: 500 } }), null);
+  assert.equal(classifyTileError({ sourceId: 'osm', error: { status: 500 } }), null);
+  assert.equal(classifyTileError(null), null);
 });
