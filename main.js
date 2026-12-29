@@ -1914,7 +1914,7 @@ function initApp() {
   }
 
   async function clearCachedData() {
-    queueState.generation += 1;
+    const clearGen = ++queueState.generation;
     if (moveendDebounceTimer) {
       clearTimeout(moveendDebounceTimer);
       moveendDebounceTimer = null;
@@ -1924,9 +1924,14 @@ function initApp() {
       clearTimeout(backoffRetryTimer);
       backoffRetryTimer = null;
     }
-    BACKOFF_UNTIL_MS = 0;
-    CONSECUTIVE_FAILURES = 0;
-    resetOverpassMirrorState(overpassMirrorState);
+    // Preserve active cooldowns on unhealthy mirrors instead of re-probing them immediately.
+    const earliestRetryMs = getEarliestOverpassRetryMs(overpassMirrorState, Date.now());
+    if (earliestRetryMs > 0) {
+      BACKOFF_UNTIL_MS = Date.now() + earliestRetryMs;
+    } else {
+      BACKOFF_UNTIL_MS = 0;
+      CONSECUTIVE_FAILURES = 0;
+    }
     ALL_FEATURES = [];
     COMPLETED_CELLS.clear();
     GEOCODE_CACHE.clear();
@@ -1950,7 +1955,7 @@ function initApp() {
         await Promise.all(
           keys
             .filter((k) => k.startsWith('tcnm-runtime-'))
-            .map((k) => caches.delete(k))
+            .map((k) => caches.delete(k).catch(() => { storageError = true; }))
         );
       } catch {
         storageError = true;
@@ -1972,6 +1977,10 @@ function initApp() {
       : 'Cleared cached bins and map tiles.';
     setSettingsStatus(msg);
     setStatus(msg, { clearAfterMs: 3200 });
+
+    if (clearGen === queueState.generation && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM) {
+      queueCellsForBounds(map.getBounds(), { prioritize: true });
+    }
   }
 
   function quantize(value) {

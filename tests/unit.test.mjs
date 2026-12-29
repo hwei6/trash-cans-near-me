@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import {
   CATEGORY_META,
   classifyFeature,
@@ -796,4 +798,243 @@ test('classifyTileError classifies OSM 429 and 403 tile responses only', () => {
   assert.equal(classifyTileError({ sourceId: 'bins', error: { status: 500 } }), null);
   assert.equal(classifyTileError({ sourceId: 'osm', error: { status: 500 } }), null);
   assert.equal(classifyTileError(null), null);
+});
+
+test('fetchOverpassWithFailover recovers cleanly after transient ERR_INSUFFICIENT_RESOURCES cooldown', async () => {
+  const bbox = [-71.1, 42.3, -71.0, 42.4];
+  const state = createOverpassMirrorState();
+  let now = 1000000;
+
+  // Both mirrors transiently hit resource pressure -> cools down for 45s (not permanent).
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async () => {
+        throw new TypeError('net::ERR_INSUFFICIENT_RESOURCES');
+      }
+    }),
+    (err) => err.allMirrorsUnavailable === true && err.allExpectedFailures === true && shouldLogCellFetchError(err) === false
+  );
+
+  // While cooling down, zero probes run.
+  let probeCount = 0;
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state,
+      nowFn: () => now + 5000,
+      isOnline: () => true,
+      fetchImpl: async () => {
+        probeCount += 1;
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ elements: [] }) };
+      }
+    }),
+    (err) => err.coolingDown === true && err.retryAfterMs > 0
+  );
+  assert.equal(probeCount, 0);
+
+  // Once cooldown elapses, request succeeds and clears failure tracking.
+  const recovered = await fetchOverpassWithFailover(bbox, {
+    state,
+    nowFn: () => now + 200000,
+    isOnline: () => true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ elements: [{ type: 'node', id: 404, lat: 42.36, lon: -71.05, tags: { amenity: 'waste_basket' } }] })
+    })
+  });
+  assert.equal(recovered.length, 1);
+  assert.equal(state.cooldownUntil.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.equal(state.failures.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.deepEqual(getAvailableOverpassMirrors(state, now + 200000), OVERPASS_ENDPOINTS);
+});
+
+test('service-worker isolates Cache API errors, preserves online status codes, coalesces pruning, and propagates aborts', async () => {
+  const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
+
+  function createSwHarness({ cacheThrows = false } = {}) {
+    const listeners = new Map();
+    const store = new Map();
+    const stats = { keysCalls: 0, maxConcurrentKeys: 0, activeKeys: 0, putCalls: 0, deleteCalls: 0 };
+
+    function getCache(name) {
+      if (!store.has(name)) store.set(name, new Map());
+      const map = store.get(name);
+      return {
+        async match(key) {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          return map.get(typeof key === 'string' ? key : key.url);
+        },
+        async put(key, resp) {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          stats.putCalls += 1;
+          map.set(typeof key === 'string' ? key : key.url, resp);
+        },
+        async delete(key) {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          stats.deleteCalls += 1;
+          return map.delete(typeof key === 'string' ? key : key.url);
+        },
+        async keys() {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          stats.keysCalls += 1;
+          stats.activeKeys += 1;
+          stats.maxConcurrentKeys = Math.max(stats.maxConcurrentKeys, stats.activeKeys);
+          await new Promise((r) => setTimeout(r, 2));
+          stats.activeKeys -= 1;
+          return [...map.keys()].map((url) => ({ url }));
+        },
+        async addAll() {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+        }
+      };
+    }
+
+    let fetchImpl = async () => new Response('ok', { status: 200 });
+    const sandbox = {
+      self: {
+        location: { origin: 'https://example.test' },
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        skipWaiting() {},
+        clients: { claim() {} }
+      },
+      caches: {
+        async open(name) {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          return getCache(name);
+        },
+        async match(key) {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          const k = typeof key === 'string' ? key : key.url;
+          for (const map of store.values()) {
+            if (map.has(k)) return map.get(k);
+          }
+          return undefined;
+        },
+        async keys() {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          return [...store.keys()];
+        },
+        async delete(name) {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          return store.delete(name);
+        }
+      },
+      fetch: (...args) => fetchImpl(...args),
+      Response,
+      URL,
+      Date,
+      Set,
+      Map,
+      Promise,
+      console
+    };
+    vm.runInNewContext(swSource, sandbox);
+    const onFetch = listeners.get('fetch');
+
+    async function dispatch(url, { signal = null } = {}) {
+      let syncOpen = true;
+      let respPromise = null;
+      const waits = [];
+      const evt = {
+        request: { url, method: 'GET', mode: 'cors', ...(signal ? { signal } : {}) },
+        respondWith(p) {
+          assert.equal(syncOpen, true);
+          respPromise = p;
+        },
+        waitUntil(p) {
+          assert.equal(syncOpen, true);
+          waits.push(p);
+        }
+      };
+      onFetch(evt);
+      syncOpen = false;
+      if (!respPromise) return null;
+      try {
+        const resp = await respPromise;
+        await Promise.all(waits);
+        return resp;
+      } catch (err) {
+        await Promise.all(waits);
+        throw err;
+      }
+    }
+
+    return { store, stats, dispatch, setFetch: (fn) => { fetchImpl = fn; } };
+  }
+
+  // (a) Cache API failures degrade to live network fetch without 503 (Offline).
+  const throwing = createSwHarness({ cacheThrows: true });
+  throwing.setFetch(async () => new Response('live', { status: 200 }));
+  const liveTile = await throwing.dispatch('https://tile.openstreetmap.org/14/1/1.png');
+  assert.equal(liveTile.status, 200);
+  assert.equal(await liveTile.text(), 'live');
+  assert.equal((await throwing.dispatch('https://example.test/index.html')).status, 200);
+  assert.equal((await throwing.dispatch('https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js')).status, 200);
+
+  // (b) Online 429/403/504/503 with empty cache return actual upstream status; network failure returns 503 Offline.
+  const h = createSwHarness();
+  for (const status of [429, 403, 504, 503]) {
+    h.setFetch(async () => new Response(`err-${status}`, { status, statusText: `HTTP ${status}` }));
+    const r = await h.dispatch(`https://tile.openstreetmap.org/14/2/${status}.png`);
+    assert.equal(r.status, status);
+    assert.equal(await r.text(), `err-${status}`);
+  }
+  assert.equal(h.store.get('tcnm-runtime-v3')?.size || 0, 0);
+
+  h.setFetch(async () => { throw new TypeError('Failed to fetch'); });
+  const off = await h.dispatch('https://tile.openstreetmap.org/14/2/999.png');
+  assert.equal(off.status, 503);
+  assert.equal(off.statusText, 'Offline');
+
+  // (c) Burst of 60 tile writes coalesces pruning to a single in-flight pass; fresh hits never rewrite cache.
+  const burst = createSwHarness();
+  const freshHeaders = { Date: new Date().toUTCString(), 'Cache-Control': 'max-age=86400' };
+  burst.setFetch(async (req) => new Response(`t:${req.url}`, { status: 200, headers: freshHeaders }));
+  await Promise.all(
+    Array.from({ length: 60 }, (_, i) => burst.dispatch(`https://tile.openstreetmap.org/14/3/${i}.png`))
+  );
+  assert.equal(burst.stats.maxConcurrentKeys, 1);
+  assert.ok(burst.stats.keysCalls <= 3);
+
+  const putsBefore = burst.stats.putCalls;
+  const delsBefore = burst.stats.deleteCalls;
+  assert.equal((await burst.dispatch('https://tile.openstreetmap.org/14/3/0.png')).status, 200);
+  assert.equal(burst.stats.putCalls, putsBefore);
+  assert.equal(burst.stats.deleteCalls, delsBefore);
+
+  for (let i = 60; i < 200; i++) {
+    await burst.dispatch(`https://tile.openstreetmap.org/14/3/${i}.png`);
+  }
+  const rt = burst.store.get('tcnm-runtime-v3');
+  assert.equal(rt.size, 180);
+  assert.equal(rt.has('https://tile.openstreetmap.org/14/3/0.png'), true);
+  assert.equal(rt.has('https://tile.openstreetmap.org/14/3/1.png'), false);
+
+  // (d) Pre-aborted and in-flight aborted tile requests propagate AbortError cleanly.
+  const aborted = createSwHarness();
+  const preCtrl = new AbortController();
+  preCtrl.abort();
+  let netCalled = false;
+  aborted.setFetch(async () => { netCalled = true; return new Response('ok', { status: 200 }); });
+  await assert.rejects(
+    () => aborted.dispatch('https://tile.openstreetmap.org/14/4/1.png', { signal: preCtrl.signal }),
+    (err) => err.name === 'AbortError'
+  );
+  assert.equal(netCalled, false);
+
+  const liveCtrl = new AbortController();
+  aborted.setFetch(async (_req, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => {
+      const e = new Error('The operation was aborted.');
+      e.name = 'AbortError';
+      reject(e);
+    }, { once: true });
+  }));
+  const pending = aborted.dispatch('https://tile.openstreetmap.org/14/4/2.png', { signal: liveCtrl.signal });
+  setTimeout(() => liveCtrl.abort(), 10);
+  await assert.rejects(() => pending, (err) => err.name === 'AbortError');
 });
