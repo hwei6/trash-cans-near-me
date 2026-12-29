@@ -1532,6 +1532,8 @@ function initApp() {
   let moveendDebounceTimer = null;
   let layoutSyncRaf = null;
   let layoutSyncTimer = null;
+  let lastMapWidth = 0;
+  let lastMapHeight = 0;
 
   let activePopup = null;
   let activePopupFeature = null;
@@ -1634,7 +1636,7 @@ function initApp() {
         // Layer maxzoom is exclusive in MapLibre; keep > 19 so z19 tiles over-zoom cleanly.
         maxzoom: 22,
         paint: {
-          'raster-fade-duration': 150
+          'raster-fade-duration': 0
         }
       }
     ]
@@ -1656,6 +1658,12 @@ function initApp() {
     MAP_EL.innerHTML = '<div class="map-fallback">Unable to initialize the map in this browser.</div>';
     setStatus('Map initialization failed.');
     return;
+  }
+
+  if (MAP_EL && typeof MAP_EL.getBoundingClientRect === 'function') {
+    const initRect = MAP_EL.getBoundingClientRect();
+    lastMapWidth = Math.round(initRect.width);
+    lastMapHeight = Math.round(initRect.height);
   }
 
   let scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
@@ -1778,18 +1786,29 @@ function initApp() {
     FILTER_CHIPS.forEach((chip) => {
       const key = chip.dataset.filter || 'all';
       const baseLabel = chip.dataset.label || chip.textContent.trim();
-      chip.textContent = '';
-      chip.appendChild(document.createTextNode(baseLabel));
-      if (counts) {
-        const count = counts[key] ?? 0;
-        const badge = document.createElement('span');
-        badge.className = 'chip-count';
+      let badge = chip.querySelector('.chip-count');
+      if (!badge) {
+        chip.textContent = '';
+        chip.appendChild(document.createTextNode(baseLabel));
+        badge = document.createElement('span');
+        badge.className = 'chip-count chip-count-hidden';
         badge.setAttribute('aria-hidden', 'true');
-        badge.textContent = String(count);
+        badge.textContent = '0';
         chip.appendChild(badge);
-        chip.setAttribute('aria-label', `${baseLabel} (${count})`);
+      }
+      if (counts) {
+        const count = String(counts[key] ?? 0);
+        if (badge.textContent !== count) badge.textContent = count;
+        badge.classList.remove('chip-count-hidden');
+        const nextLabel = `${baseLabel} (${count})`;
+        if (chip.getAttribute('aria-label') !== nextLabel) {
+          chip.setAttribute('aria-label', nextLabel);
+        }
       } else {
-        chip.removeAttribute('aria-label');
+        badge.classList.add('chip-count-hidden');
+        if (chip.hasAttribute('aria-label')) {
+          chip.removeAttribute('aria-label');
+        }
       }
     });
   }
@@ -2374,12 +2393,23 @@ function initApp() {
   }
 
   function runMapLayoutSync() {
+    const rect = MAP_EL && typeof MAP_EL.getBoundingClientRect === 'function'
+      ? MAP_EL.getBoundingClientRect()
+      : null;
+    const width = rect ? Math.round(rect.width) : 0;
+    const height = rect ? Math.round(rect.height) : 0;
+    if (rect && (width === 0 || height === 0)) return;
+    if (rect && width === lastMapWidth && height === lastMapHeight) return;
     if (typeof map.resize === 'function') {
       try {
         map.resize();
       } catch {
         // Ignore transient resize errors during layout changes or teardown.
       }
+    }
+    if (rect) {
+      lastMapWidth = width;
+      lastMapHeight = height;
     }
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
