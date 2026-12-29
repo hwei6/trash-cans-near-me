@@ -1044,6 +1044,20 @@ export function shouldLogCellFetchError(err) {
   return true;
 }
 
+export function formatOverpassBackoffMessage(kind, retryMs) {
+  const secs = Math.max(1, Math.ceil((Number(retryMs) || 0) / 1000));
+  switch (kind) {
+    case 'rate_limit':
+      return `Overpass servers are rate limited. Retrying in ${secs}s.`;
+    case 'timeout':
+      return `Overpass servers timed out. Retrying in ${secs}s.`;
+    case 'unavailable':
+      return `All Overpass servers are unavailable. Retrying in ${secs}s.`;
+    default:
+      return `Overpass fetch failed. Retrying in ${secs}s.`;
+  }
+}
+
 function computeMirrorCooldownMs(err, consecutiveFailures = 1) {
   const retryAfterMs = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0
     ? Math.min(OVERPASS_COOLDOWN_MAX_MS, err.retryAfterMs)
@@ -1493,6 +1507,10 @@ function initApp() {
   const LOCATE_LABEL_DESKTOP = LOCATE_BTN?.querySelector('.label-desktop');
   const LOCATE_LABEL_MOBILE = LOCATE_BTN?.querySelector('.label-mobile');
   const SEARCH_SUGGESTIONS_EL = document.getElementById('searchSuggestions');
+  const APP_EL = document.getElementById('app');
+  const HEADER_EL = document.getElementById('appHeader') || document.querySelector('header');
+  const FS_TOP_ZONE = document.getElementById('fsTopZone');
+  const FS_HEADER_TOGGLE = document.getElementById('fsHeaderToggle');
   const MAP_EL = document.getElementById('map');
   const MAP_WRAP = document.querySelector('.map-wrap');
 
@@ -1535,6 +1553,7 @@ function initApp() {
   let layoutSyncTimer = null;
   let fsSyncRaf = null;
   let fsSyncTimers = [];
+  let fsHeaderHideTimer = null;
   let lastMapWidth = 0;
   let lastMapHeight = 0;
 
@@ -1548,6 +1567,7 @@ function initApp() {
   const overpassMirrorState = createOverpassMirrorState();
   let CONSECUTIVE_FAILURES = 0;
   let BACKOFF_UNTIL_MS = 0;
+  let lastOverpassFailureKind = null;
   let backoffRetryTimer = null;
   let LAST_ZOOM_HINT_TS = 0;
   const GEOCODE_CACHE = new Map();
@@ -1597,6 +1617,9 @@ function initApp() {
   window.addEventListener('online', () => {
     updateOnlineStatus();
     setStatus('Back online.', { clearAfterMs: 2200 });
+    if (map && typeof map.getZoom === 'function' && map.getZoom() >= MIN_FETCH_ZOOM) {
+      queueCellsForBounds(map.getBounds(), { prioritize: true });
+    }
     processFetchQueue();
   });
   window.addEventListener('offline', () => {
@@ -1672,7 +1695,7 @@ function initApp() {
   let scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-right');
-  map.addControl(new maplibregl.FullscreenControl({ container: MAP_WRAP || MAP_EL }), 'top-right');
+  map.addControl(new maplibregl.FullscreenControl({ container: APP_EL || MAP_WRAP || MAP_EL }), 'top-right');
   map.addControl(scaleControl, 'top-left');
 
   function clearSlowTileTimer() {
@@ -1934,6 +1957,7 @@ function initApp() {
     } else {
       BACKOFF_UNTIL_MS = 0;
       CONSECUTIVE_FAILURES = 0;
+      lastOverpassFailureKind = null;
     }
     ALL_FEATURES = [];
     COMPLETED_CELLS.clear();
@@ -1977,11 +2001,18 @@ function initApp() {
 
     const msg = storageError
       ? 'Cleared in-memory bins; some browser storage could not be removed.'
-      : 'Cleared cached bins and map tiles.';
+      : 'Cleared cached bins.';
     setSettingsStatus(msg);
-    setStatus(msg, { clearAfterMs: 3200 });
 
-    if (clearGen === queueState.generation && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM) {
+    const remainingBackoffMs = Math.max(0, BACKOFF_UNTIL_MS - Date.now());
+    const willReload = clearGen === queueState.generation && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM;
+    if (willReload && remainingBackoffMs > 0) {
+      setStatus(`${msg} ${formatOverpassBackoffMessage(lastOverpassFailureKind, remainingBackoffMs)}`, { clearAfterMs: 0 });
+    } else {
+      setStatus(msg, { clearAfterMs: 3200 });
+    }
+
+    if (willReload) {
       queueCellsForBounds(map.getBounds(), { prioritize: true });
     }
   }
@@ -2087,8 +2118,14 @@ function initApp() {
 
     const now = Date.now();
     if (now < BACKOFF_UNTIL_MS) {
+      const remainingMs = BACKOFF_UNTIL_MS - now;
+      if ((!ALL_FEATURES.length && !String(STATUS.textContent || '').includes('Retrying in')) || !STATUS.textContent) {
+        setStatus(formatOverpassBackoffMessage(lastOverpassFailureKind, remainingMs), {
+          clearAfterMs: ALL_FEATURES.length === 0 ? 0 : Math.min(8000, remainingMs + 1000)
+        });
+      }
       if (navigator.onLine !== false) {
-        scheduleBackoffRetry(BACKOFF_UNTIL_MS - now);
+        scheduleBackoffRetry(remainingMs);
       }
       return;
     }
@@ -2121,6 +2158,7 @@ function initApp() {
       }
       CONSECUTIVE_FAILURES = 0;
       BACKOFF_UNTIL_MS = 0;
+      lastOverpassFailureKind = null;
       const added = integrateFeatures(features, 'Overpass', cell.id);
       queueState.batchAdded += added;
       COMPLETED_CELLS.set(cell.id, Date.now());
@@ -2160,24 +2198,24 @@ function initApp() {
           ? (retryAfterMs > 0 ? retryAfterMs : computedDelay)
           : Math.max(computedDelay, retryAfterMs);
         BACKOFF_UNTIL_MS = Date.now() + delayMs;
-        const secs = Math.max(1, Math.ceil(delayMs / 1000));
-        let msg;
-        if (err?.allRateLimited) {
-          msg = `Overpass mirrors are rate limited. Retrying in ${secs}s.`;
-        } else if (err?.coolingDown) {
-          msg = `Overpass mirrors are cooling down. Retrying in ${secs}s.`;
+        if (err?.allRateLimited || err?.status === 429) {
+          lastOverpassFailureKind = 'rate_limit';
+        } else if (err?.timedOut || err?.lastTimedOut || err?.lastStatus === 504 || err?.lastStatus === 408) {
+          lastOverpassFailureKind = 'timeout';
+        } else if (err?.coolingDown && lastOverpassFailureKind) {
+          // Preserve the initial failure reason while mirrors cool down.
         } else if (err?.allMirrorsUnavailable) {
-          msg = `All Overpass mirrors are unavailable. Retrying in ${secs}s.`;
-        } else if (err?.status === 429) {
-          msg = `Overpass rate limit hit. Pausing retries for ${secs}s.`;
+          lastOverpassFailureKind = 'unavailable';
         } else {
-          msg = `Overpass fetch failed. Retry available in ${secs}s.`;
+          lastOverpassFailureKind = 'failed';
         }
-        setStatus(msg, { clearAfterMs: Math.min(8000, delayMs + 1000) });
         if (err?.allMirrorsUnavailable && !COMPLETED_CELLS.has(cell.id) && (cell.retries || 0) < 1) {
           requeueCell = { ...cell, retries: (cell.retries || 0) + 1 };
         }
-        if ((queueState.queue.length || requeueCell) && navigator.onLine !== false) {
+        const willRetry = Boolean((queueState.queue.length || requeueCell) && navigator.onLine !== false);
+        const msg = formatOverpassBackoffMessage(lastOverpassFailureKind, delayMs);
+        setStatus(msg, { clearAfterMs: (willRetry && !ALL_FEATURES.length) ? 0 : Math.min(12000, delayMs + 1000) });
+        if (willRetry) {
           scheduleBackoffRetry(delayMs);
         }
         return;
@@ -2459,7 +2497,75 @@ function initApp() {
     }, 180);
   }
 
+  function isAppFullscreen() {
+    if (!APP_EL) return false;
+    return document.fullscreenElement === APP_EL || document.webkitFullscreenElement === APP_EL;
+  }
+
+  function clearFullscreenHeaderHideTimer() {
+    if (fsHeaderHideTimer !== null) {
+      clearTimeout(fsHeaderHideTimer);
+      fsHeaderHideTimer = null;
+    }
+  }
+
+  function shouldKeepFullscreenHeaderVisible() {
+    return Boolean(
+      (HEADER_EL && HEADER_EL.contains(document.activeElement)) ||
+      CURRENT_SUGGESTIONS.length > 0 ||
+      (DID_YOU_MEAN_EL && !DID_YOU_MEAN_EL.hidden) ||
+      (SETTINGS_PANEL && !SETTINGS_PANEL.hidden)
+    );
+  }
+
+  function setFullscreenHeaderOpen(open) {
+    if (!APP_EL) return;
+    const nextOpen = Boolean(open && isAppFullscreen());
+    if (nextOpen) {
+      clearFullscreenHeaderHideTimer();
+    }
+    APP_EL.classList.toggle('fs-header-open', nextOpen);
+    if (FS_HEADER_TOGGLE) {
+      FS_HEADER_TOGGLE.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    }
+  }
+
+  function scheduleFullscreenHeaderHide(delayMs = 260) {
+    clearFullscreenHeaderHideTimer();
+    if (!isAppFullscreen() || shouldKeepFullscreenHeaderVisible()) return;
+    fsHeaderHideTimer = setTimeout(() => {
+      fsHeaderHideTimer = null;
+      if (isAppFullscreen() && !shouldKeepFullscreenHeaderVisible()) {
+        setFullscreenHeaderOpen(false);
+      }
+    }, delayMs);
+  }
+
+  function revealFullscreenHeaderTemporarily(durationMs = 1800) {
+    if (!isAppFullscreen()) return;
+    setFullscreenHeaderOpen(true);
+    scheduleFullscreenHeaderHide(durationMs);
+  }
+
+  function syncFullscreenHeader() {
+    const fsActive = isAppFullscreen();
+    if (FS_HEADER_TOGGLE) {
+      FS_HEADER_TOGGLE.hidden = !fsActive;
+    }
+    if (!fsActive) {
+      clearFullscreenHeaderHideTimer();
+      setFullscreenHeaderOpen(false);
+      return;
+    }
+    if (shouldKeepFullscreenHeaderVisible()) {
+      setFullscreenHeaderOpen(true);
+    } else {
+      scheduleFullscreenHeaderHide(0);
+    }
+  }
+
   function scheduleFullscreenSync() {
+    syncFullscreenHeader();
     if (fsSyncRaf !== null && typeof window.cancelAnimationFrame === 'function') {
       window.cancelAnimationFrame(fsSyncRaf);
       fsSyncRaf = null;
@@ -2483,6 +2589,41 @@ function initApp() {
         runMapLayoutSync({ forceResize: true });
       }, delay);
       fsSyncTimers.push(id);
+    });
+  }
+
+  if (FS_TOP_ZONE) {
+    FS_TOP_ZONE.addEventListener('pointerenter', () => {
+      if (isAppFullscreen()) setFullscreenHeaderOpen(true);
+    });
+    FS_TOP_ZONE.addEventListener('pointerleave', () => {
+      scheduleFullscreenHeaderHide(260);
+    });
+  }
+  if (FS_HEADER_TOGGLE) {
+    FS_HEADER_TOGGLE.addEventListener('click', () => {
+      if (!isAppFullscreen()) return;
+      setFullscreenHeaderOpen(true);
+      SEARCH_INPUT.focus();
+      SEARCH_INPUT.select();
+    });
+  }
+  if (HEADER_EL) {
+    HEADER_EL.addEventListener('pointerenter', () => {
+      if (isAppFullscreen()) setFullscreenHeaderOpen(true);
+    });
+    HEADER_EL.addEventListener('pointerleave', () => {
+      scheduleFullscreenHeaderHide(260);
+    });
+    HEADER_EL.addEventListener('focusin', () => {
+      if (isAppFullscreen()) setFullscreenHeaderOpen(true);
+    });
+    HEADER_EL.addEventListener('focusout', () => {
+      setTimeout(() => {
+        if (isAppFullscreen() && !shouldKeepFullscreenHeaderVisible()) {
+          setFullscreenHeaderOpen(false);
+        }
+      }, 0);
     });
   }
 
@@ -2531,6 +2672,7 @@ function initApp() {
     } else {
       setSettingsStatus('');
     }
+    syncFullscreenHeader();
   }
 
   function updateUserLocationOverlay(lng, lat, accuracy) {
@@ -2853,6 +2995,7 @@ function initApp() {
 
     SEARCH_SUGGESTIONS_EL.classList.add('visible');
     SEARCH_INPUT.setAttribute('aria-expanded', 'true');
+    syncFullscreenHeader();
     if (HIGHLIGHT_INDEX >= 0 && CURRENT_SUGGESTIONS[HIGHLIGHT_INDEX]) {
       const activeId = `search-option-${HIGHLIGHT_INDEX}`;
       SEARCH_INPUT.setAttribute('aria-activedescendant', activeId);
@@ -2870,12 +3013,14 @@ function initApp() {
     SEARCH_SUGGESTIONS_EL.classList.remove('visible');
     SEARCH_INPUT.setAttribute('aria-expanded', 'false');
     SEARCH_INPUT.removeAttribute('aria-activedescendant');
+    syncFullscreenHeader();
   }
 
   function hideDidYouMean() {
     if (!DID_YOU_MEAN_EL) return;
     DID_YOU_MEAN_EL.hidden = true;
     DID_YOU_MEAN_EL.textContent = '';
+    syncFullscreenHeader();
   }
 
   function showDidYouMean(places, label = 'Did you mean:') {
@@ -2912,6 +3057,7 @@ function initApp() {
     DID_YOU_MEAN_EL.appendChild(dismiss);
 
     DID_YOU_MEAN_EL.hidden = false;
+    syncFullscreenHeader();
   }
 
   async function geocodePhoton(query) {
@@ -3367,6 +3513,9 @@ function initApp() {
         setStatus('', { clearAfterMs: 0 });
       }
       SEARCH_INPUT.blur();
+      if (isAppFullscreen() && !shouldKeepFullscreenHeaderVisible()) {
+        setFullscreenHeaderOpen(false);
+      }
     }
   });
 
@@ -3397,6 +3546,13 @@ function initApp() {
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
+      e.preventDefault();
+      if (isAppFullscreen()) setFullscreenHeaderOpen(true);
+      SEARCH_INPUT.focus();
+      SEARCH_INPUT.select();
+      return;
+    }
     if (e.ctrlKey || e.metaKey) return;
     const isAltGraph = typeof e.getModifierState === 'function' && e.getModifierState('AltGraph');
     const target = e.target;
@@ -3418,6 +3574,7 @@ function initApp() {
       if (document.activeElement === SEARCH_INPUT) {
         SEARCH_INPUT.blur();
       }
+      revealFullscreenHeaderTemporarily(1800);
       locateOnce();
       return;
     }
@@ -3427,6 +3584,7 @@ function initApp() {
 
     if (e.key === '/' && !e.altKey) {
       e.preventDefault();
+      if (isAppFullscreen()) setFullscreenHeaderOpen(true);
       SEARCH_INPUT.focus();
       SEARCH_INPUT.select();
     }
@@ -3451,7 +3609,7 @@ function initApp() {
       updateFilterCounts();
     }
     queueCellsForBounds(map.getBounds(), { prioritize: true });
-    if (!ALL_FEATURES.length) {
+    if (!ALL_FEATURES.length && map.getZoom() < MIN_FETCH_ZOOM && !queueState.activeToken && !queueState.queue.length) {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
     }
     map.on('moveend', () => {

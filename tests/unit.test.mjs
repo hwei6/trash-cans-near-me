@@ -43,6 +43,7 @@ import {
   isFailoverEligibleError,
   isExpectedExhaustionError,
   shouldLogCellFetchError,
+  formatOverpassBackoffMessage,
   recordOverpassFailure,
   recordOverpassSuccess,
   resetOverpassMirrorState,
@@ -858,13 +859,24 @@ test('fetchOverpassWithFailover recovers cleanly after transient ERR_INSUFFICIEN
   assert.deepEqual(getAvailableOverpassMirrors(state, now + 200000), OVERPASS_ENDPOINTS);
 });
 
-test('service-worker isolates Cache API errors, preserves online status codes, coalesces pruning, and propagates aborts', async () => {
+test('formatOverpassBackoffMessage reports retry reason and rounded seconds', () => {
+  assert.equal(formatOverpassBackoffMessage('rate_limit', 12000), 'Overpass servers are rate limited. Retrying in 12s.');
+  assert.equal(formatOverpassBackoffMessage('timeout', 4100), 'Overpass servers timed out. Retrying in 5s.');
+  assert.equal(formatOverpassBackoffMessage('unavailable', 0), 'All Overpass servers are unavailable. Retrying in 1s.');
+  assert.equal(formatOverpassBackoffMessage('failed', 9500), 'Overpass fetch failed. Retrying in 10s.');
+  assert.equal(formatOverpassBackoffMessage(null, 2500), 'Overpass fetch failed. Retrying in 3s.');
+});
+
+test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tiles, Photon, Overpass, and other cross-origin requests', async () => {
   const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
 
-  function createSwHarness({ cacheThrows = false } = {}) {
+  function createSwHarness({ cacheThrows = false, initialCaches = {} } = {}) {
     const listeners = new Map();
     const store = new Map();
-    const stats = { keysCalls: 0, maxConcurrentKeys: 0, activeKeys: 0, putCalls: 0, deleteCalls: 0 };
+    for (const [k, v] of Object.entries(initialCaches)) {
+      store.set(k, new Map(Object.entries(v)));
+    }
+    const stats = { fetchCalls: 0, putCalls: 0, deletedCaches: [] };
 
     function getCache(name) {
       if (!store.has(name)) store.set(name, new Map());
@@ -878,20 +890,6 @@ test('service-worker isolates Cache API errors, preserves online status codes, c
           if (cacheThrows) throw new Error('QuotaExceededError');
           stats.putCalls += 1;
           map.set(typeof key === 'string' ? key : key.url, resp);
-        },
-        async delete(key) {
-          if (cacheThrows) throw new Error('QuotaExceededError');
-          stats.deleteCalls += 1;
-          return map.delete(typeof key === 'string' ? key : key.url);
-        },
-        async keys() {
-          if (cacheThrows) throw new Error('QuotaExceededError');
-          stats.keysCalls += 1;
-          stats.activeKeys += 1;
-          stats.maxConcurrentKeys = Math.max(stats.maxConcurrentKeys, stats.activeKeys);
-          await new Promise((r) => setTimeout(r, 2));
-          stats.activeKeys -= 1;
-          return [...map.keys()].map((url) => ({ url }));
         },
         async addAll() {
           if (cacheThrows) throw new Error('QuotaExceededError');
@@ -926,13 +924,16 @@ test('service-worker isolates Cache API errors, preserves online status codes, c
         },
         async delete(name) {
           if (cacheThrows) throw new Error('CacheStorage unavailable');
+          stats.deletedCaches.push(name);
           return store.delete(name);
         }
       },
-      fetch: (...args) => fetchImpl(...args),
+      fetch: (...args) => {
+        stats.fetchCalls += 1;
+        return fetchImpl(...args);
+      },
       Response,
       URL,
-      Date,
       Set,
       Map,
       Promise,
@@ -940,13 +941,14 @@ test('service-worker isolates Cache API errors, preserves online status codes, c
     };
     vm.runInNewContext(swSource, sandbox);
     const onFetch = listeners.get('fetch');
+    const onActivate = listeners.get('activate');
 
-    async function dispatch(url, { signal = null } = {}) {
+    async function dispatch(url, { method = 'GET', mode = 'cors', signal = null } = {}) {
       let syncOpen = true;
       let respPromise = null;
       const waits = [];
       const evt = {
-        request: { url, method: 'GET', mode: 'cors', ...(signal ? { signal } : {}) },
+        request: { url, method, mode, ...(signal ? { signal } : {}) },
         respondWith(p) {
           assert.equal(syncOpen, true);
           respPromise = p;
@@ -969,68 +971,90 @@ test('service-worker isolates Cache API errors, preserves online status codes, c
       }
     }
 
-    return { store, stats, dispatch, setFetch: (fn) => { fetchImpl = fn; } };
+    async function activate() {
+      const waits = [];
+      onActivate({ waitUntil(p) { waits.push(p); } });
+      await Promise.all(waits);
+    }
+
+    return { store, stats, dispatch, activate, setFetch: (fn) => { fetchImpl = fn; } };
   }
 
-  // (a) Cache API failures degrade to live network fetch without 503 (Offline).
+  // (a) OSM tiles, Photon, Overpass, and other cross-origin requests bypass SW completely (no respondWith, no SW fetch).
+  const bypass = createSwHarness();
+  const bypassUrls = [
+    'https://tile.openstreetmap.org/14/4958/6055.png',
+    'https://photon.komoot.io/api/?q=Boston',
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://other.example/resource.json'
+  ];
+  for (const url of bypassUrls) {
+    assert.equal(await bypass.dispatch(url), null, `expected bypass for ${url}`);
+  }
+  assert.equal(bypass.stats.fetchCalls, 0);
+  assert.equal(bypass.store.size, 0);
+
+  // (b) Activate cleans legacy shell and runtime caches while keeping tcnm-shell-v7.
+  const cleanup = createSwHarness({
+    initialCaches: {
+      'tcnm-shell-v6': { 'https://example.test/index.html': new Response('old') },
+      'tcnm-runtime-v3': { 'https://tile.openstreetmap.org/14/1/1.png': new Response('tile') },
+      'tcnm-shell-v7': { 'https://example.test/index.html': new Response('new') }
+    }
+  });
+  await cleanup.activate();
+  assert.deepEqual(cleanup.stats.deletedCaches.sort(), ['tcnm-runtime-v3', 'tcnm-shell-v6']);
+  assert.equal(cleanup.store.has('tcnm-shell-v7'), true);
+
+  // (c) Shell assets cache in tcnm-shell-v7 and fall back to Cache Storage or 503 Offline when disconnected.
+  const shell = createSwHarness();
+  shell.setFetch(async (reqOrUrl) => {
+    const u = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
+    return new Response(`fresh:${u}`, { status: 200 });
+  });
+  const htmlResp = await shell.dispatch('https://example.test/index.html', { mode: 'navigate' });
+  assert.equal(htmlResp.status, 200);
+  assert.equal(await htmlResp.text(), 'fresh:https://example.test/index.html');
+  assert.equal(shell.store.get('tcnm-shell-v7').has('https://example.test/index.html'), true);
+
+  const mlUrl = 'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js';
+  const mlResp = await shell.dispatch(mlUrl);
+  assert.equal(mlResp.status, 200);
+  assert.equal(shell.store.get('tcnm-shell-v7').has(mlUrl), true);
+
+  // Second request for pinned MapLibre asset serves from shell cache without fetching.
+  const fetchesBefore = shell.stats.fetchCalls;
+  assert.equal((await shell.dispatch(mlUrl)).status, 200);
+  assert.equal(shell.stats.fetchCalls, fetchesBefore);
+
+  // Offline serves cached shell HTML and returns 503 Offline for uncached same-origin asset.
+  shell.setFetch(async () => { throw new TypeError('Failed to fetch'); });
+  const offlineHtml = await shell.dispatch('https://example.test/index.html', { mode: 'navigate' });
+  assert.equal(offlineHtml.status, 200);
+  const offlineMiss = await shell.dispatch('https://example.test/icons/missing.png');
+  assert.equal(offlineMiss.status, 503);
+  assert.equal(offlineMiss.statusText, 'Offline');
+
+  // (d) Cache API failures degrade to live network fetch without 503 (Offline).
   const throwing = createSwHarness({ cacheThrows: true });
   throwing.setFetch(async () => new Response('live', { status: 200 }));
-  const liveTile = await throwing.dispatch('https://tile.openstreetmap.org/14/1/1.png');
-  assert.equal(liveTile.status, 200);
-  assert.equal(await liveTile.text(), 'live');
   assert.equal((await throwing.dispatch('https://example.test/index.html')).status, 200);
-  assert.equal((await throwing.dispatch('https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js')).status, 200);
+  assert.equal((await throwing.dispatch(mlUrl)).status, 200);
 
-  // (b) Online 429/403/504/503 with empty cache return actual upstream status; network failure returns 503 Offline.
-  const h = createSwHarness();
-  for (const status of [429, 403, 504, 503]) {
-    h.setFetch(async () => new Response(`err-${status}`, { status, statusText: `HTTP ${status}` }));
-    const r = await h.dispatch(`https://tile.openstreetmap.org/14/2/${status}.png`);
-    assert.equal(r.status, status);
-    assert.equal(await r.text(), `err-${status}`);
-  }
-  assert.equal(h.store.get('tcnm-runtime-v3')?.size || 0, 0);
-
-  h.setFetch(async () => { throw new TypeError('Failed to fetch'); });
-  const off = await h.dispatch('https://tile.openstreetmap.org/14/2/999.png');
-  assert.equal(off.status, 503);
-  assert.equal(off.statusText, 'Offline');
-
-  // (c) Burst of 60 tile writes coalesces pruning to a single in-flight pass; fresh hits never rewrite cache.
-  const burst = createSwHarness();
-  const freshHeaders = { Date: new Date().toUTCString(), 'Cache-Control': 'max-age=86400' };
-  burst.setFetch(async (req) => new Response(`t:${req.url}`, { status: 200, headers: freshHeaders }));
-  await Promise.all(
-    Array.from({ length: 60 }, (_, i) => burst.dispatch(`https://tile.openstreetmap.org/14/3/${i}.png`))
-  );
-  assert.equal(burst.stats.maxConcurrentKeys, 1);
-  assert.ok(burst.stats.keysCalls <= 3);
-
-  const putsBefore = burst.stats.putCalls;
-  const delsBefore = burst.stats.deleteCalls;
-  assert.equal((await burst.dispatch('https://tile.openstreetmap.org/14/3/0.png')).status, 200);
-  assert.equal(burst.stats.putCalls, putsBefore);
-  assert.equal(burst.stats.deleteCalls, delsBefore);
-
-  for (let i = 60; i < 200; i++) {
-    await burst.dispatch(`https://tile.openstreetmap.org/14/3/${i}.png`);
-  }
-  const rt = burst.store.get('tcnm-runtime-v3');
-  assert.equal(rt.size, 180);
-  assert.equal(rt.has('https://tile.openstreetmap.org/14/3/0.png'), true);
-  assert.equal(rt.has('https://tile.openstreetmap.org/14/3/1.png'), false);
-
-  // (d) Pre-aborted and in-flight aborted tile requests propagate AbortError cleanly.
+  // (e) Aborted same-origin and pinned external requests propagate AbortError cleanly.
   const aborted = createSwHarness();
   const preCtrl = new AbortController();
   preCtrl.abort();
-  let netCalled = false;
-  aborted.setFetch(async () => { netCalled = true; return new Response('ok', { status: 200 }); });
   await assert.rejects(
-    () => aborted.dispatch('https://tile.openstreetmap.org/14/4/1.png', { signal: preCtrl.signal }),
+    () => aborted.dispatch('https://example.test/main.js', { signal: preCtrl.signal }),
     (err) => err.name === 'AbortError'
   );
-  assert.equal(netCalled, false);
+  await assert.rejects(
+    () => aborted.dispatch(mlUrl, { signal: preCtrl.signal }),
+    (err) => err.name === 'AbortError'
+  );
+  assert.equal(aborted.stats.fetchCalls, 0);
 
   const liveCtrl = new AbortController();
   aborted.setFetch(async (_req, init) => new Promise((_, reject) => {
@@ -1040,7 +1064,7 @@ test('service-worker isolates Cache API errors, preserves online status codes, c
       reject(e);
     }, { once: true });
   }));
-  const pending = aborted.dispatch('https://tile.openstreetmap.org/14/4/2.png', { signal: liveCtrl.signal });
+  const pending = aborted.dispatch(mlUrl, { signal: liveCtrl.signal });
   setTimeout(() => liveCtrl.abort(), 10);
   await assert.rejects(() => pending, (err) => err.name === 'AbortError');
 });

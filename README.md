@@ -22,13 +22,13 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## Usage
 
 1. Load the site in your browser.
-2. Search for a city or address, tap **Current location**, or zoom in (`>= 11`) to trigger live bin fetching.
+2. Search for a city or address, tap **Current location**, or zoom in (`>= 12`) to trigger live bin fetching.
 3. Toggle the category chips (with visible viewport counts) or open **Nearest bins** to jump to the closest matching bins with Google Maps walking directions links.
-4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and map tiles.
+4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and search results.
 
 ### Keyboard Shortcuts (Desktop)
 
-- `/`: Focus the search field.
+- `/` or `Ctrl+K` / `Cmd+K`: Focus the search field (and reveal the header overlay in fullscreen).
 - `Alt+L`: Center on your current location.
 - `Esc`: Close autocomplete, settings, popup, nearest bins drawer, or suggestions.
 
@@ -42,7 +42,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 - **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
 - **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
-- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, passive LRU caching for map tiles (never caching error responses), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
+- **Offline support**: The service worker caches only the static app shell (`tcnm-shell-v7`: network-first for app code/markup, cache-first for icons and pinned MapLibre assets) and displays an offline banner when disconnected. OpenStreetMap tiles, Photon geocoding, and Overpass API requests bypass the service worker completely so the browser manages HTTP caching, connection pooling, and aborts natively.
 
 ---
 
@@ -62,7 +62,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 - Geolocation runs only when the user clicks **Current location** (or presses `Alt+L`).
 - Centering the map via search or geolocation requests map tiles from OpenStreetMap and bin data from Overpass for the visible region.
 - Address searches sent after typing (`>= 3` characters) or submitting go directly to Photon (`photon.komoot.io`).
-- Cached bin data and preferences live in `localStorage` (with per-cell expiration), and app/tile caches live in Cache Storage. Use **Settings → Clear cached data** (or clear browser site data) to remove cached bins and tiles.
+- Cached bin data and preferences live in `localStorage` (with per-cell expiration), and the static app shell lives in Cache Storage. Use **Settings → Clear cached data** to remove saved bins and cached search results, or clear browser site data to also remove HTTP-cached map tiles.
 - A Content Security Policy meta tag restricts external script, style, image, font, and connection origins while keeping standard `Referrer-Policy: strict-origin-when-cross-origin` for OpenStreetMap tile compliance.
 
 ---
