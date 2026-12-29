@@ -26,7 +26,7 @@ const SEARCH_CELL_RADIUS_DEG = 0.06;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
 const MOVEEND_DEBOUNCE_MS = 250;
 
-const OVERPASS_TIMEOUT_MS = 12000;
+const OVERPASS_TIMEOUT_MS = 18000;
 const OVERPASS_MIRROR_COOLDOWN_MS = 60000;
 const OVERPASS_NETWORK_COOLDOWN_MS = 45000;
 const OVERPASS_CONN_REFUSED_COOLDOWN_MS = 180000;
@@ -1091,7 +1091,7 @@ export function resetOverpassMirrorState(state) {
   state.nextIndex = 0;
 }
 
-function buildOverpassQuery(bbox, queryTimeoutSec = 10) {
+function buildOverpassQuery(bbox, queryTimeoutSec = 15) {
   const [w, s, e, n] = bbox;
   return `[out:json][timeout:${queryTimeoutSec}];
 (
@@ -1105,7 +1105,7 @@ function buildOverpassQuery(bbox, queryTimeoutSec = 10) {
   node["vending"="excrement_bags"](${s},${w},${n},${e});
   node["vending:excrement_bags"="yes"](${s},${w},${n},${e});
 );
-out body;`;
+out body qt;`;
 }
 
 function makeAbortError() {
@@ -1146,8 +1146,8 @@ export async function fetchOverpassWithFailover(
     throw coolErr;
   }
 
-  // Keep server timeout slightly below client abort deadline so 504 returns cleanly.
-  const queryTimeoutSec = Math.max(5, Math.floor(timeoutMs / 1000) - 2);
+  // Keep server timeout 3s below client abort deadline so 504 returns cleanly.
+  const queryTimeoutSec = Math.max(5, Math.floor(timeoutMs / 1000) - 3);
   const body = new URLSearchParams({ data: buildOverpassQuery(bbox, queryTimeoutSec) });
   let lastErr = null;
   let attempts = 0;
@@ -1494,6 +1494,7 @@ function initApp() {
   const LOCATE_LABEL_MOBILE = LOCATE_BTN?.querySelector('.label-mobile');
   const SEARCH_SUGGESTIONS_EL = document.getElementById('searchSuggestions');
   const MAP_EL = document.getElementById('map');
+  const MAP_WRAP = document.querySelector('.map-wrap');
 
   const SETTINGS_BTN = document.getElementById('settingsBtn');
   const SETTINGS_PANEL = document.getElementById('settingsPanel');
@@ -1532,6 +1533,8 @@ function initApp() {
   let moveendDebounceTimer = null;
   let layoutSyncRaf = null;
   let layoutSyncTimer = null;
+  let fsSyncRaf = null;
+  let fsSyncTimers = [];
   let lastMapWidth = 0;
   let lastMapHeight = 0;
 
@@ -1669,7 +1672,7 @@ function initApp() {
   let scaleControl = new maplibregl.ScaleControl({ unit: UNIT_SYSTEM, maxWidth: 150 });
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-right');
-  map.addControl(new maplibregl.FullscreenControl(), 'top-right');
+  map.addControl(new maplibregl.FullscreenControl({ container: MAP_WRAP || MAP_EL }), 'top-right');
   map.addControl(scaleControl, 'top-left');
 
   function clearSlowTileTimer() {
@@ -2401,19 +2404,26 @@ function initApp() {
     setStatus(`Coordinates: ${text}`, { clearAfterMs: 4200 });
   }
 
-  function runMapLayoutSync() {
+  function runMapLayoutSync({ forceResize = false } = {}) {
     const rect = MAP_EL && typeof MAP_EL.getBoundingClientRect === 'function'
       ? MAP_EL.getBoundingClientRect()
       : null;
     const width = rect ? Math.round(rect.width) : 0;
     const height = rect ? Math.round(rect.height) : 0;
     if (rect && (width === 0 || height === 0)) return;
-    if (rect && width === lastMapWidth && height === lastMapHeight) return;
+    if (!forceResize && rect && width === lastMapWidth && height === lastMapHeight) return;
     if (typeof map.resize === 'function') {
       try {
         map.resize();
       } catch {
         // Ignore transient resize errors during layout changes or teardown.
+      }
+    }
+    if (forceResize && typeof map.triggerRepaint === 'function') {
+      try {
+        map.triggerRepaint();
+      } catch {
+        // Ignore transient repaint errors during layout changes or teardown.
       }
     }
     if (rect) {
@@ -2447,6 +2457,50 @@ function initApp() {
       layoutSyncTimer = null;
       runMapLayoutSync();
     }, 180);
+  }
+
+  function scheduleFullscreenSync() {
+    if (fsSyncRaf !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(fsSyncRaf);
+      fsSyncRaf = null;
+    }
+    if (fsSyncTimers.length) {
+      fsSyncTimers.forEach((id) => clearTimeout(id));
+      fsSyncTimers = [];
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      fsSyncRaf = window.requestAnimationFrame(() => {
+        fsSyncRaf = null;
+        runMapLayoutSync({ forceResize: true });
+      });
+    } else {
+      runMapLayoutSync({ forceResize: true });
+    }
+    // Re-sync after native fullscreen transition animations settle (e.g., macOS Spaces).
+    [180, 450].forEach((delay) => {
+      const id = setTimeout(() => {
+        fsSyncTimers = fsSyncTimers.filter((t) => t !== id);
+        runMapLayoutSync({ forceResize: true });
+      }, delay);
+      fsSyncTimers.push(id);
+    });
+  }
+
+  document.addEventListener('fullscreenchange', scheduleFullscreenSync);
+  document.addEventListener('webkitfullscreenchange', scheduleFullscreenSync);
+
+  const mapCanvas = typeof map.getCanvas === 'function' ? map.getCanvas() : null;
+  if (mapCanvas && typeof mapCanvas.addEventListener === 'function') {
+    const contextLostMsg = 'Map graphics context lost; restoring...';
+    mapCanvas.addEventListener('webglcontextlost', () => {
+      setStatus(contextLostMsg);
+    });
+    mapCanvas.addEventListener('webglcontextrestored', () => {
+      if (STATUS && STATUS.textContent === contextLostMsg) {
+        setStatus('', { clearAfterMs: 0 });
+      }
+      runMapLayoutSync({ forceResize: true });
+    });
   }
 
   function setNearestOpen(open, { returnFocus = false } = {}) {

@@ -569,7 +569,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses ex
   let capturedBody = '';
   const features = await fetchOverpassWithFailover(bbox, {
     state,
-    timeoutMs: 12000,
+    timeoutMs: 18000,
     nowFn: () => now,
     isOnline: () => true,
     fetchImpl: async (url, init) => {
@@ -583,22 +583,28 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses ex
     }
   });
   assert.deepEqual(seen, mirrors);
-  assert.ok(decodeURIComponent(capturedBody).includes('[timeout:10]'), capturedBody);
+  const decodedBody = decodeURIComponent(capturedBody.replace(/\+/g, ' '));
+  assert.ok(decodedBody.includes('[timeout:15]'), capturedBody);
+  assert.ok(decodedBody.includes('out body qt;'), capturedBody);
   assert.equal(features.length, 1);
   assert.equal(features[0].properties['@id'], 'node/77');
 
   // Subsequent fetch stays on healthy mirror 3 without probing cooled-down mirrors.
   const seen2 = [];
+  let capturedBody2 = '';
   await fetchOverpassWithFailover(bbox, {
     state,
+    timeoutMs: 12000,
     nowFn: () => now + 1000,
     isOnline: () => true,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       seen2.push(url);
+      capturedBody2 = String(init?.body || '');
       return makeOk(78, 42.3602, -71.0573);
     }
   });
   assert.deepEqual(seen2, [mirrors[2]]);
+  assert.ok(decodeURIComponent(capturedBody2).includes('[timeout:9]'), capturedBody2);
 
   // Timeout on mirror 1 fails over to mirror 2 without aborting parent controller.
   const timeoutState = createOverpassMirrorState();

@@ -371,6 +371,48 @@ kbd {
 #map {
   height: 100%;
   width: 100%;
+  background: #dbe6ff;
+}
+
+.map-wrap:fullscreen,
+#map:fullscreen {
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0;
+  margin: 0;
+  background: #dbe6ff;
+}
+
+.map-wrap:-webkit-full-screen,
+#map:-webkit-full-screen {
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0;
+  margin: 0;
+  background: #dbe6ff;
+}
+
+.map-wrap:fullscreen::backdrop,
+#map:fullscreen::backdrop {
+  background: #dbe6ff;
+}
+
+.map-wrap:fullscreen #map,
+.map-wrap:fullscreen .maplibregl-canvas-container,
+.map-wrap:fullscreen .maplibregl-canvas,
+#map:fullscreen .maplibregl-canvas-container,
+#map:fullscreen .maplibregl-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.map-wrap:-webkit-full-screen #map,
+.map-wrap:-webkit-full-screen .maplibregl-canvas-container,
+.map-wrap:-webkit-full-screen .maplibregl-canvas,
+#map:-webkit-full-screen .maplibregl-canvas-container,
+#map:-webkit-full-screen .maplibregl-canvas {
+  width: 100%;
+  height: 100%;
 }
 
 .map-fallback {
