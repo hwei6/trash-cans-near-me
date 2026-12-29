@@ -37,7 +37,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## How It Works
 
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
-- **Dynamic data fetch**: At zoom level `>= 11`, the app queries the Overpass API for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, cancellation on new searches or far pans, and exponential backoff on rate limits or server errors).
+- **Dynamic data fetch**: At zoom level `>= 11`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`, `lz4.overpass-api.de`) for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, per-mirror cooldowns and automatic failover on rate limits, server errors, timeouts, or network failures, and cancellation on new searches or far pans).
 - **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
 - **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.

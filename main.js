@@ -1,4 +1,8 @@
-const OVERPASS_ENDPOINT = 'https://overpass-api.de/api/interpreter';
+export const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter'
+];
 const GEOCODE_ENDPOINT = 'https://photon.komoot.io/api/';
 
 const LS_FEATURES_KEY = 'tcnm:features:v2';
@@ -23,6 +27,11 @@ const SEARCH_CELL_RADIUS_DEG = 0.12;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
 
 const OVERPASS_TIMEOUT_MS = 20000;
+const OVERPASS_MIRROR_COOLDOWN_MS = 60000;
+const OVERPASS_NETWORK_COOLDOWN_MS = 45000;
+const OVERPASS_TIMEOUT_COOLDOWN_MS = 30000;
+const OVERPASS_SERVER_COOLDOWN_MS = 30000;
+const OVERPASS_COOLDOWN_MAX_MS = 300000;
 const GEOCODE_TIMEOUT_MS = 10000;
 const GEOCODE_DEBOUNCE_MS = 350;
 const GEOCODE_MIN_CHARS = 3;
@@ -860,7 +869,12 @@ export function enqueueCellEntries(state, cells, { prioritize = false, force = f
   for (const cell of ordered) {
     if (state.completedCells.has(cell.id) || state.requestedCells.has(cell.id)) continue;
     state.requestedCells.add(cell.id);
-    const payload = { id: cell.id, bbox: cell.bbox, force: Boolean(force) };
+    const payload = {
+      id: cell.id,
+      bbox: cell.bbox,
+      force: Boolean(force),
+      retries: Number.isFinite(cell.retries) ? cell.retries : 0
+    };
     if (prioritize) {
       state.queue.unshift(payload);
     } else {
@@ -896,6 +910,268 @@ export function settleActiveCell(state, token) {
     cleared = true;
   }
   return cleared;
+}
+
+function parseRetryAfterMs(value) {
+  if (!value) return 0;
+  const trimmed = String(value).trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const ms = parseInt(trimmed, 10) * 1000;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(OVERPASS_COOLDOWN_MAX_MS, ms) : 0;
+}
+
+export function createOverpassMirrorState(endpoints = OVERPASS_ENDPOINTS) {
+  return {
+    endpoints: Array.isArray(endpoints) ? [...endpoints] : [...OVERPASS_ENDPOINTS],
+    cooldownUntil: new Map(),
+    failures: new Map(),
+    nextIndex: 0
+  };
+}
+
+export function getAvailableOverpassMirrors(state, now = Date.now()) {
+  const list = state?.endpoints || [];
+  const len = list.length;
+  if (!len) return [];
+  const start = ((state.nextIndex % len) + len) % len;
+  const available = [];
+  for (let i = 0; i < len; i++) {
+    const endpoint = list[(start + i) % len];
+    const until = state.cooldownUntil.get(endpoint) || 0;
+    if (until <= now) available.push(endpoint);
+  }
+  return available;
+}
+
+export function getEarliestOverpassRetryMs(state, now = Date.now()) {
+  const list = state?.endpoints || [];
+  if (!list.length) return OVERPASS_NETWORK_COOLDOWN_MS;
+  let minWait = Infinity;
+  for (const endpoint of list) {
+    const wait = Math.max(0, (state.cooldownUntil.get(endpoint) || 0) - now);
+    if (wait < minWait) minWait = wait;
+  }
+  return Number.isFinite(minWait) ? minWait : OVERPASS_NETWORK_COOLDOWN_MS;
+}
+
+export function isFailoverEligibleError(err) {
+  if (!err) return false;
+  if (err.name === 'AbortError' && !err.timedOut) return false;
+  if (err.timedOut) return true;
+  if (err.isInvalidPayload) return true;
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) {
+    return status === 429 || status === 404 || status === 408 || (status >= 500 && status <= 599);
+  }
+  const detail = [err.message, err.code, err.cause?.code].filter(Boolean).join(' ');
+  return err.name === 'TypeError' ||
+    /failed to fetch|networkerror|load failed|connection[_ ]refused|econnrefused|fetch failed/i.test(detail);
+}
+
+function computeMirrorCooldownMs(err, consecutiveFailures = 1) {
+  const retryAfterMs = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0
+    ? Math.min(OVERPASS_COOLDOWN_MAX_MS, err.retryAfterMs)
+    : 0;
+  const expFactor = 2 ** Math.max(0, consecutiveFailures - 1);
+  if (err?.status === 429) {
+    return retryAfterMs || Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_MIRROR_COOLDOWN_MS * expFactor);
+  }
+  if (err?.timedOut) {
+    return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_TIMEOUT_COOLDOWN_MS * expFactor);
+  }
+  if (err?.status >= 500 && err?.status <= 599) {
+    return Math.max(retryAfterMs, Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_SERVER_COOLDOWN_MS * expFactor));
+  }
+  return Math.min(OVERPASS_COOLDOWN_MAX_MS, OVERPASS_NETWORK_COOLDOWN_MS * expFactor);
+}
+
+export function recordOverpassFailure(state, endpoint, err, now = Date.now()) {
+  const nextFailures = (state.failures.get(endpoint) || 0) + 1;
+  state.failures.set(endpoint, nextFailures);
+  const delayMs = computeMirrorCooldownMs(err, nextFailures);
+  state.cooldownUntil.set(endpoint, now + delayMs);
+  const idx = state.endpoints.indexOf(endpoint);
+  if (idx >= 0 && state.endpoints.length > 0) {
+    state.nextIndex = (idx + 1) % state.endpoints.length;
+  }
+  return delayMs;
+}
+
+export function recordOverpassSuccess(state, endpoint) {
+  state.cooldownUntil.delete(endpoint);
+  state.failures.delete(endpoint);
+  const idx = state.endpoints.indexOf(endpoint);
+  if (idx >= 0) {
+    state.nextIndex = idx;
+  }
+}
+
+export function resetOverpassMirrorState(state) {
+  state.cooldownUntil.clear();
+  state.failures.clear();
+  state.nextIndex = 0;
+}
+
+function buildOverpassQuery(bbox) {
+  const [w, s, e, n] = bbox;
+  return `[out:json][timeout:20];
+(
+  node["amenity"="waste_basket"](${s},${w},${n},${e});
+  node["amenity"="waste_disposal"](${s},${w},${n},${e});
+  node["amenity"="recycling"](${s},${w},${n},${e});
+  node["amenity"="vending_machine"]["vending"="dog_excrement_bags"](${s},${w},${n},${e});
+  node["amenity"="vending_machine"]["vending"="dog_waste_bags"](${s},${w},${n},${e});
+  node["amenity"="vending_machine"]["vending"="pet_waste_bags"](${s},${w},${n},${e});
+  node["amenity"="vending_machine"]["vending"="waste_bags"](${s},${w},${n},${e});
+  node["vending"="excrement_bags"](${s},${w},${n},${e});
+  node["vending:excrement_bags"="yes"](${s},${w},${n},${e});
+);
+out body;`;
+}
+
+function makeAbortError() {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+export async function fetchOverpassWithFailover(
+  bbox,
+  {
+    state = createOverpassMirrorState(),
+    controller = new AbortController(),
+    fetchImpl = fetch,
+    timeoutMs = OVERPASS_TIMEOUT_MS,
+    isOnline = () => (typeof navigator === 'undefined' || navigator.onLine !== false),
+    nowFn = Date.now
+  } = {}
+) {
+  if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) {
+    throw new Error('Invalid bounding box');
+  }
+  if (controller.signal.aborted) {
+    throw makeAbortError();
+  }
+  if (!isOnline()) {
+    const offlineErr = new Error('Offline');
+    offlineErr.offline = true;
+    throw offlineErr;
+  }
+
+  const candidates = getAvailableOverpassMirrors(state, nowFn());
+  if (!candidates.length) {
+    const coolErr = new Error('All Overpass mirrors are cooling down');
+    coolErr.allMirrorsUnavailable = true;
+    coolErr.coolingDown = true;
+    coolErr.retryAfterMs = getEarliestOverpassRetryMs(state, nowFn());
+    throw coolErr;
+  }
+
+  const body = new URLSearchParams({ data: buildOverpassQuery(bbox) });
+  let lastErr = null;
+  let attempts = 0;
+  let allRateLimited = true;
+
+  for (const endpoint of candidates) {
+    if (controller.signal.aborted) {
+      throw makeAbortError();
+    }
+    if (!isOnline()) {
+      const offlineErr = new Error('Offline');
+      offlineErr.offline = true;
+      throw offlineErr;
+    }
+
+    const attemptController = new AbortController();
+    let attemptTimedOut = false;
+    const onParentAbort = () => attemptController.abort();
+    controller.signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      attemptTimedOut = true;
+      attemptController.abort();
+    }, timeoutMs);
+
+    try {
+      const resp = await fetchImpl(endpoint, {
+        method: 'POST',
+        body,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          Accept: 'application/json'
+        },
+        mode: 'cors',
+        signal: attemptController.signal
+      });
+      if (!resp.ok) {
+        const err = new Error(`Overpass error ${resp.status}`);
+        err.status = resp.status;
+        err.endpoint = endpoint;
+        const retryAfterMs = parseRetryAfterMs(resp.headers && resp.headers.get && resp.headers.get('Retry-After'));
+        if (retryAfterMs > 0) err.retryAfterMs = retryAfterMs;
+        throw err;
+      }
+      let data;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        if (parseErr?.name === 'AbortError') throw parseErr;
+        if (parseErr && typeof parseErr === 'object') {
+          parseErr.isInvalidPayload = true;
+          parseErr.endpoint = endpoint;
+        }
+        throw parseErr;
+      }
+      if (controller.signal.aborted) {
+        throw makeAbortError();
+      }
+      if (attemptTimedOut) {
+        const timeoutErr = makeAbortError();
+        timeoutErr.timedOut = true;
+        throw timeoutErr;
+      }
+      recordOverpassSuccess(state, endpoint);
+      return (data?.elements || [])
+        .filter((el) => el.type === 'node' && Number.isFinite(el.lat) && Number.isFinite(el.lon))
+        .map((el) => ({
+          type: 'Feature',
+          properties: {
+            '@id': `node/${el.id}`,
+            source: 'OpenStreetMap',
+            ...(el.tags || {})
+          },
+          geometry: { type: 'Point', coordinates: [el.lon, el.lat] }
+        }));
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw makeAbortError();
+      }
+      if (!isOnline()) {
+        throw err;
+      }
+      if (attemptTimedOut && err?.name === 'AbortError') {
+        err.timedOut = true;
+      }
+      if (!isFailoverEligibleError(err)) {
+        throw err;
+      }
+      attempts += 1;
+      if (err?.status !== 429) allRateLimited = false;
+      recordOverpassFailure(state, endpoint, err, nowFn());
+      lastErr = err;
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  const exhaustedErr = new Error('All Overpass mirrors are unavailable');
+  exhaustedErr.allMirrorsUnavailable = true;
+  exhaustedErr.retryAfterMs = getEarliestOverpassRetryMs(state, nowFn());
+  exhaustedErr.lastStatus = lastErr?.status;
+  exhaustedErr.lastTimedOut = Boolean(lastErr?.timedOut);
+  exhaustedErr.allRateLimited = attempts > 0 && allRateLimited;
+  exhaustedErr.cause = lastErr;
+  throw exhaustedErr;
 }
 
 export function countByCategoryInBounds(features, bounds) {
@@ -1155,6 +1431,7 @@ function initApp() {
 
   const queueState = createQueueState();
   const COMPLETED_CELLS = queueState.completedCells;
+  const overpassMirrorState = createOverpassMirrorState();
   let CONSECUTIVE_FAILURES = 0;
   let BACKOFF_UNTIL_MS = 0;
   let backoffRetryTimer = null;
@@ -1459,6 +1736,7 @@ function initApp() {
     }
     BACKOFF_UNTIL_MS = 0;
     CONSECUTIVE_FAILURES = 0;
+    resetOverpassMirrorState(overpassMirrorState);
     ALL_FEATURES = [];
     COMPLETED_CELLS.clear();
     GEOCODE_CACHE.clear();
@@ -1628,6 +1906,7 @@ function initApp() {
       setStatus('Loading bins...');
     }
     let stale = false;
+    let requeueCell = null;
     try {
       const features = await fetchOverpassBBox(cell.bbox, controller);
       if (token.aborted || token.gen !== queueState.generation) {
@@ -1661,30 +1940,51 @@ function initApp() {
       }
       if (err?.name === 'AbortError' && !err.timedOut) {
         // Intentional cancellation on new search or far pan; proceed with queued cells.
-      } else if (navigator.onLine === false) {
+      } else if (err?.offline || navigator.onLine === false) {
         setStatus('Offline: showing cached bins.', { clearAfterMs: 3200 });
         return;
       } else {
-        if (err?.status !== 429 && err?.name !== 'AbortError') {
+        const suppressWarn = err?.status === 429 ||
+          err?.name === 'AbortError' ||
+          err?.allRateLimited ||
+          err?.coolingDown;
+        if (!suppressWarn) {
           console.warn('Cell fetch failed', err);
         }
         CONSECUTIVE_FAILURES += 1;
         const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : 0;
         const computedDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** (CONSECUTIVE_FAILURES - 1)));
-        const delayMs = Math.max(computedDelay, retryAfterMs);
+        const delayMs = err?.allMirrorsUnavailable
+          ? (retryAfterMs > 0 ? retryAfterMs : computedDelay)
+          : Math.max(computedDelay, retryAfterMs);
         BACKOFF_UNTIL_MS = Date.now() + delayMs;
-        const secs = Math.ceil(delayMs / 1000);
-        const msg = err?.status === 429
-          ? `Overpass rate limit hit. Pausing retries for ${secs}s.`
-          : `Overpass fetch failed. Retry available in ${secs}s.`;
+        const secs = Math.max(1, Math.ceil(delayMs / 1000));
+        let msg;
+        if (err?.allRateLimited) {
+          msg = `Overpass mirrors are rate limited. Retrying in ${secs}s.`;
+        } else if (err?.coolingDown) {
+          msg = `Overpass mirrors are cooling down. Retrying in ${secs}s.`;
+        } else if (err?.allMirrorsUnavailable) {
+          msg = `All Overpass mirrors are unavailable. Retrying in ${secs}s.`;
+        } else if (err?.status === 429) {
+          msg = `Overpass rate limit hit. Pausing retries for ${secs}s.`;
+        } else {
+          msg = `Overpass fetch failed. Retry available in ${secs}s.`;
+        }
         setStatus(msg, { clearAfterMs: Math.min(8000, delayMs + 1000) });
-        if (queueState.queue.length && navigator.onLine !== false) {
+        if (err?.allMirrorsUnavailable && !COMPLETED_CELLS.has(cell.id) && (cell.retries || 0) < 1) {
+          requeueCell = { ...cell, retries: (cell.retries || 0) + 1 };
+        }
+        if ((queueState.queue.length || requeueCell) && navigator.onLine !== false) {
           scheduleBackoffRetry(delayMs);
         }
         return;
       }
     } finally {
       settleActiveCell(queueState, token);
+      if (!stale && token.gen === queueState.generation && requeueCell) {
+        enqueueCellEntries(queueState, [requeueCell], { prioritize: true, force: requeueCell.force });
+      }
     }
 
     if (stale || token.gen !== queueState.generation) return;
@@ -1717,76 +2017,8 @@ function initApp() {
     );
   }
 
-  async function fetchOverpassBBox(bbox, controller = new AbortController()) {
-    if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) {
-      throw new Error('Invalid bounding box');
-    }
-    const [w, s, e, n] = bbox;
-    const query = `[out:json][timeout:20];
-(
-  node["amenity"="waste_basket"](${s},${w},${n},${e});
-  node["amenity"="waste_disposal"](${s},${w},${n},${e});
-  node["amenity"="recycling"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="dog_excrement_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="dog_waste_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="pet_waste_bags"](${s},${w},${n},${e});
-  node["amenity"="vending_machine"]["vending"="waste_bags"](${s},${w},${n},${e});
-  node["vending"="excrement_bags"](${s},${w},${n},${e});
-  node["vending:excrement_bags"="yes"](${s},${w},${n},${e});
-);
-out body;`;
-    const body = new URLSearchParams({ data: query });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, OVERPASS_TIMEOUT_MS);
-    let data;
-    try {
-      const resp = await fetch(OVERPASS_ENDPOINT, {
-        method: 'POST',
-        body,
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          Accept: 'application/json'
-        },
-        mode: 'cors',
-        signal: controller.signal
-      });
-      if (!resp.ok) {
-        const err = new Error(`Overpass error ${resp.status}`);
-        err.status = resp.status;
-        const retryAfter = resp.headers.get('Retry-After');
-        if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
-          err.retryAfterMs = parseInt(retryAfter.trim(), 10) * 1000;
-        }
-        throw err;
-      }
-      data = await resp.json();
-      if (controller.signal.aborted) {
-        const abortErr = new Error('The operation was aborted.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-    } catch (err) {
-      if (timedOut && err?.name === 'AbortError') {
-        err.timedOut = true;
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
-    return (data.elements || [])
-      .filter((el) => el.type === 'node' && Number.isFinite(el.lat) && Number.isFinite(el.lon))
-      .map((el) => ({
-        type: 'Feature',
-        properties: {
-          '@id': `node/${el.id}`,
-          source: 'OpenStreetMap',
-          ...(el.tags || {})
-        },
-        geometry: { type: 'Point', coordinates: [el.lon, el.lat] }
-      }));
+  function fetchOverpassBBox(bbox, controller = new AbortController()) {
+    return fetchOverpassWithFailover(bbox, { state: overpassMirrorState, controller });
   }
 
   function findNearestBin(originLngLat, filter = ACTIVE_FILTER) {

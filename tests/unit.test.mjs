@@ -30,7 +30,16 @@ import {
   cancelQueuedCells,
   enqueueCellEntries,
   beginActiveCell,
-  settleActiveCell
+  settleActiveCell,
+  OVERPASS_ENDPOINTS,
+  createOverpassMirrorState,
+  getAvailableOverpassMirrors,
+  getEarliestOverpassRetryMs,
+  isFailoverEligibleError,
+  recordOverpassFailure,
+  recordOverpassSuccess,
+  resetOverpassMirrorState,
+  fetchOverpassWithFailover
 } from '../main.js';
 
 test('classification, deduplication, and escaping', () => {
@@ -462,4 +471,218 @@ test('dedupeSuggestions keeps distinct nearby branches with different addresses'
   const bostonVenue = { name: 'Boston', streetLine: '100 State St', state: 'Massachusetts', center: [-71.055, 42.359] };
   assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonCity]).length, 1);
   assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonVenue]).length, 2);
+});
+
+test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => {
+  assert.deepEqual(OVERPASS_ENDPOINTS, [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter'
+  ]);
+
+  const state = createOverpassMirrorState();
+  const t0 = 100000;
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+  assert.equal(getEarliestOverpassRetryMs(state, t0), 0);
+
+  // 429 honors Retry-After and rotates starting mirror.
+  const d1 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[0], { status: 429, retryAfterMs: 12000 }, t0);
+  assert.equal(d1, 12000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [
+    OVERPASS_ENDPOINTS[1],
+    OVERPASS_ENDPOINTS[2]
+  ]);
+
+  // Network refusal cools down mirror 2; only mirror 3 stays eligible.
+  const connErr = new TypeError('Failed to fetch');
+  connErr.cause = { code: 'ECONNREFUSED' };
+  const d2 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[1], connErr, t0);
+  assert.equal(d2, 45000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [OVERPASS_ENDPOINTS[2]]);
+
+  // Mirror 3 timeout puts all mirrors on cooldown; earliest retry equals mirror 1's Retry-After.
+  const d3 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[2], { name: 'AbortError', timedOut: true }, t0);
+  assert.equal(d3, 30000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), []);
+  assert.equal(getEarliestOverpassRetryMs(state, t0 + 5000), 7000);
+
+  // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking.
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [OVERPASS_ENDPOINTS[0]]);
+  recordOverpassSuccess(state, OVERPASS_ENDPOINTS[0]);
+  assert.equal(state.failures.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.equal(state.cooldownUntil.has(OVERPASS_ENDPOINTS[0]), false);
+
+  resetOverpassMirrorState(state);
+  assert.equal(state.nextIndex, 0);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+
+  assert.equal(isFailoverEligibleError({ status: 429 }), true);
+  assert.equal(isFailoverEligibleError({ status: 503 }), true);
+  assert.equal(isFailoverEligibleError({ status: 400 }), false);
+  assert.equal(isFailoverEligibleError({ name: 'AbortError' }), false);
+  assert.equal(isFailoverEligibleError({ name: 'AbortError', timedOut: true }), true);
+  assert.equal(isFailoverEligibleError({ message: 'net::ERR_CONNECTION_REFUSED' }), true);
+  assert.equal(isFailoverEligibleError({ isInvalidPayload: true }), true);
+});
+
+test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offline/abort/all-cooling', async () => {
+  const bbox = [-71.1, 42.3, -71.0, 42.4];
+  const makeOk = (id, lat, lon) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: async () => ({ elements: [{ type: 'node', id, lat, lon, tags: { amenity: 'waste_basket' } }] })
+  });
+  const makeStatus = (status, retryAfter) => ({
+    ok: false,
+    status,
+    headers: new Headers(retryAfter ? { 'Retry-After': String(retryAfter) } : {})
+  });
+
+  // Failover: 429 on mirror 1, ERR_CONNECTION_REFUSED on mirror 2, success on mirror 3.
+  let now = 500000;
+  const state = createOverpassMirrorState();
+  const seen = [];
+  const features = await fetchOverpassWithFailover(bbox, {
+    state,
+    nowFn: () => now,
+    isOnline: () => true,
+    fetchImpl: async (url) => {
+      seen.push(url);
+      if (url === OVERPASS_ENDPOINTS[0]) return makeStatus(429, 20);
+      if (url === OVERPASS_ENDPOINTS[1]) {
+        const err = new TypeError('ERR_CONNECTION_REFUSED');
+        throw err;
+      }
+      return makeOk(77, 42.3601, -71.0572);
+    }
+  });
+  assert.deepEqual(seen, OVERPASS_ENDPOINTS);
+  assert.equal(features.length, 1);
+  assert.equal(features[0].properties['@id'], 'node/77');
+
+  // Subsequent fetch stays on healthy mirror 3 without probing cooled-down mirrors.
+  const seen2 = [];
+  await fetchOverpassWithFailover(bbox, {
+    state,
+    nowFn: () => now + 1000,
+    isOnline: () => true,
+    fetchImpl: async (url) => {
+      seen2.push(url);
+      return makeOk(78, 42.3602, -71.0573);
+    }
+  });
+  assert.deepEqual(seen2, [OVERPASS_ENDPOINTS[2]]);
+
+  // Timeout on mirror 1 fails over to mirror 2 without aborting parent controller.
+  const timeoutState = createOverpassMirrorState();
+  const timeoutCalls = [];
+  const timeoutRes = await fetchOverpassWithFailover(bbox, {
+    state: timeoutState,
+    timeoutMs: 15,
+    nowFn: () => now,
+    isOnline: () => true,
+    fetchImpl: async (url, opts) => {
+      timeoutCalls.push(url);
+      if (url === OVERPASS_ENDPOINTS[0]) {
+        return new Promise((_, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted.');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      return makeOk(88, 42.361, -71.058);
+    }
+  });
+  assert.deepEqual(timeoutCalls, [OVERPASS_ENDPOINTS[0], OVERPASS_ENDPOINTS[1]]);
+  assert.equal(timeoutRes[0].properties['@id'], 'node/88');
+
+  // All mirrors returning 429 yields allMirrorsUnavailable + allRateLimited + shortest Retry-After.
+  const rlState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: rlState,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async (url) => makeStatus(429, url === OVERPASS_ENDPOINTS[1] ? 10 : 60)
+    }),
+    (err) => err.allMirrorsUnavailable === true && err.allRateLimited === true && err.retryAfterMs === 10000
+  );
+
+  // Calling again while all mirrors are cooling down makes zero network calls.
+  let calledWhileCooling = false;
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: rlState,
+      nowFn: () => now + 2000,
+      isOnline: () => true,
+      fetchImpl: async () => {
+        calledWhileCooling = true;
+        return makeOk(99, 42.36, -71.05);
+      }
+    }),
+    (err) => err.allMirrorsUnavailable === true && err.coolingDown === true && err.retryAfterMs === 8000
+  );
+  assert.equal(calledWhileCooling, false);
+
+  // Offline skips network and avoids putting mirrors on cooldown.
+  const offState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: offState,
+      isOnline: () => false,
+      fetchImpl: async () => {
+        throw new Error('should not fetch');
+      }
+    }),
+    (err) => err.offline === true
+  );
+  assert.equal(offState.cooldownUntil.size, 0);
+
+  // Parent AbortController cancels immediately without cooling down any mirror.
+  const abortState = createOverpassMirrorState();
+  const parentCtrl = new AbortController();
+  const abortCalls = [];
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: abortState,
+      controller: parentCtrl,
+      isOnline: () => true,
+      fetchImpl: async (url) => {
+        abortCalls.push(url);
+        parentCtrl.abort();
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+    }),
+    (err) => err.name === 'AbortError' && !err.timedOut
+  );
+  assert.deepEqual(abortCalls, [OVERPASS_ENDPOINTS[0]]);
+  assert.equal(abortState.cooldownUntil.size, 0);
+
+  // Non-transient 400 error surfaces immediately without burning fallback mirrors.
+  const badState = createOverpassMirrorState();
+  const badCalls = [];
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: badState,
+      isOnline: () => true,
+      fetchImpl: async (url) => {
+        badCalls.push(url);
+        return makeStatus(400);
+      }
+    }),
+    (err) => err.status === 400
+  );
+  assert.deepEqual(badCalls, [OVERPASS_ENDPOINTS[0]]);
+  assert.equal(badState.cooldownUntil.size, 0);
+
+  // Explicit lat,lon walking directions URL check.
+  assert.equal(
+    buildWalkingDirectionsUrl(42.3601, -71.0572),
+    'https://www.google.com/maps/dir/?api=1&destination=42.3601,-71.0572&travelmode=walking'
+  );
 });
