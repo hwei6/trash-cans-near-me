@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +20,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_OUT_DIR = path.resolve(__dirname, '../data/snapshots');
 
+export const SNAPSHOT_OVERPASS_ENDPOINTS = [
+  ...OVERPASS_ENDPOINTS,
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+];
+export const SNAPSHOT_USER_AGENT = 'trash-cans-near-me-snapshots/1.0 (+https://github.com/hwei6/trash-cans-near-me)';
+
 const SNAPSHOT_VERSION = 1;
 const DEFAULT_TILE_SIZE_DEG = 0.13;
 const DEFAULT_MIN_TILE_SIZE_DEG = 0.03;
@@ -32,6 +39,91 @@ const DEFAULT_RETRY_MAX_MS = 30000;
 const MAX_SUBDIVIDE_DEPTH = 4;
 
 const STRIPPED_ITEM_PROP_KEYS = new Set(['@id', '__class', '__cell', 'source']);
+const TRANSIENT_NETWORK_RE = /fetch failed|econnreset|etimedout|econnrefused|enotfound|enetunreach|ehostunreach|und_err_/i;
+
+function configureIpv4FirstDns() {
+  if (typeof dns.setDefaultResultOrder === 'function') {
+    try {
+      dns.setDefaultResultOrder('ipv4first');
+    } catch {
+      // Ignore unsupported DNS configuration environments.
+    }
+  }
+}
+
+export function resolveSnapshotEndpoints(envValue = process.env.OVERPASS_SNAPSHOT_ENDPOINTS) {
+  if (typeof envValue === 'string' && envValue.trim()) {
+    const parsed = envValue
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+    if (parsed.length) return parsed;
+  }
+  return [...SNAPSHOT_OVERPASS_ENDPOINTS];
+}
+
+function endpointHost(endpoint) {
+  if (!endpoint) return '';
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return String(endpoint);
+  }
+}
+
+export function formatNetworkError(err, endpoint = '') {
+  if (!err) return 'unknown error';
+  const parts = [];
+  const host = endpointHost(endpoint || err.endpoint);
+  if (host) parts.push(host);
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) {
+    parts.push(`HTTP ${status}`);
+  }
+  if (err.timedOut) {
+    parts.push('timeout');
+  }
+  const msg = err.message || String(err);
+  if (msg) parts.push(msg);
+  const causeCode = err.cause?.code || err.code;
+  if (causeCode && !msg.includes(String(causeCode))) {
+    parts.push(`cause=${causeCode}`);
+  }
+  const causeMsg = err.cause?.message;
+  if (causeMsg && causeMsg !== msg && !msg.includes(String(causeMsg))) {
+    parts.push(`causeMessage=${causeMsg}`);
+  }
+  if (Array.isArray(err.cause?.errors) && err.cause.errors.length) {
+    const nested = err.cause.errors
+      .map((e) => e?.code || e?.message)
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(',');
+    if (nested) parts.push(`nested=${nested}`);
+  }
+  return parts.join(' | ');
+}
+
+function isRetryableTileError(err) {
+  if (isFailoverEligibleError(err)) return true;
+  if (!err || (err.name === 'AbortError' && !err.timedOut)) return false;
+  if (Number(err.status) > 0) return false;
+  const detail = [err.message, err.code, err.cause?.code, err.cause?.message].filter(Boolean).join(' ');
+  return TRANSIENT_NETWORK_RE.test(detail);
+}
+
+function wrapTileError(err) {
+  if (!err || err.formatted) return err;
+  const wrapped = new Error(formatNetworkError(err, err.endpoint), { cause: err });
+  wrapped.status = err.status;
+  wrapped.timedOut = err.timedOut;
+  wrapped.isInvalidPayload = err.isInvalidPayload;
+  wrapped.isRuntimeRemark = err.isRuntimeRemark;
+  wrapped.retryAfterMs = err.retryAfterMs;
+  wrapped.endpoint = err.endpoint;
+  wrapped.formatted = true;
+  return wrapped;
+}
 
 function roundCoord(value) {
   return Number(value.toFixed(6));
@@ -193,7 +285,8 @@ export async function fetchOverpassTile(
     retryBaseMs = DEFAULT_RETRY_BASE_MS,
     retryMaxMs = DEFAULT_RETRY_MAX_MS,
     sleepFn = defaultSleep,
-    nowFn = Date.now
+    nowFn = Date.now,
+    logger = console
   } = {}
 ) {
   const query = buildOverpassQuery(bbox, queryTimeoutSec, maxSizeBytes);
@@ -228,12 +321,12 @@ export async function fetchOverpassTile(
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
             Accept: 'application/json',
-            'User-Agent': 'trash-cans-near-me-snapshot-builder/1.0'
+            'User-Agent': SNAPSHOT_USER_AGENT
           },
           signal: controller.signal
         });
         if (!resp.ok) {
-          const err = new Error(`Overpass error ${resp.status} (${endpoint})`);
+          const err = new Error(`Overpass error ${resp.status}`);
           err.status = resp.status;
           err.endpoint = endpoint;
           const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('Retry-After'));
@@ -251,21 +344,24 @@ export async function fetchOverpassTile(
           throw parseErr;
         }
         if (timedOut) {
-          const timeoutErr = new Error(`Overpass timeout (${endpoint})`);
+          const timeoutErr = new Error('Overpass timeout');
           timeoutErr.name = 'AbortError';
           timeoutErr.timedOut = true;
+          timeoutErr.endpoint = endpoint;
           throw timeoutErr;
         }
         const elements = validateOverpassPayload(data, endpoint);
         recordOverpassSuccess(mirrorState, endpoint);
         return elements;
       } catch (err) {
-        if (timedOut && err && typeof err === 'object') {
-          err.timedOut = true;
+        if (err && typeof err === 'object') {
+          if (timedOut) err.timedOut = true;
+          if (!err.endpoint) err.endpoint = endpoint;
         }
-        if (!isFailoverEligibleError(err)) {
-          throw err;
+        if (!isRetryableTileError(err)) {
+          throw wrapTileError(err);
         }
+        logger?.warn?.(`[snapshots] tile attempt ${round + 1}/${maxRetries + 1} failed: ${formatNetworkError(err, endpoint)}`);
         recordOverpassFailure(mirrorState, endpoint, err, nowFn());
         lastErr = err;
       } finally {
@@ -280,7 +376,7 @@ export async function fetchOverpassTile(
     }
   }
 
-  throw lastErr || new Error('All Overpass endpoints failed');
+  throw lastErr ? wrapTileError(lastErr) : new Error('All Overpass endpoints failed');
 }
 
 export async function fetchTileWithSubdivision(bbox, opts, depth = 0) {
@@ -328,7 +424,7 @@ export async function buildRegionSnapshot(
   region,
   {
     outDir = DEFAULT_OUT_DIR,
-    mirrorState = createOverpassMirrorState(OVERPASS_ENDPOINTS),
+    mirrorState = createOverpassMirrorState(SNAPSHOT_OVERPASS_ENDPOINTS),
     fetchImpl = fetch,
     tileSizeDeg = DEFAULT_TILE_SIZE_DEG,
     minTileSizeDeg = DEFAULT_MIN_TILE_SIZE_DEG,
@@ -365,6 +461,7 @@ export async function buildRegionSnapshot(
       retryMaxMs,
       sleepFn,
       nowFn,
+      logger,
       onRequest: () => {
         reqCount += 1;
       }
@@ -433,7 +530,7 @@ export async function runSnapshotBuild({
   regions = SNAPSHOT_REGIONS,
   regionSlug = null,
   outDir = DEFAULT_OUT_DIR,
-  endpoints = OVERPASS_ENDPOINTS,
+  endpoints = resolveSnapshotEndpoints(),
   fetchImpl = fetch,
   tileSizeDeg = DEFAULT_TILE_SIZE_DEG,
   minTileSizeDeg = DEFAULT_MIN_TILE_SIZE_DEG,
@@ -501,8 +598,9 @@ export async function runSnapshotBuild({
       entryMap.set(region.id, res.entry);
     } catch (err) {
       failed += 1;
-      failures.push({ id: region.id, message: err?.message || String(err) });
-      logger?.warn?.(`[snapshots] ${region.id}: failed (${err?.message || err}); preserving previous data`);
+      const errMsg = err?.formatted ? err.message : formatNetworkError(err, err?.endpoint);
+      failures.push({ id: region.id, message: errMsg });
+      logger?.warn?.(`[snapshots] ${region.id}: failed (${errMsg}); preserving previous data`);
       // Keep any previously written snapshot file and manifest entry untouched.
       if (!entryMap.has(region.id)) {
         const existingFile = await readJsonIfExists(path.join(outDir, `${region.id}.json`));
@@ -570,6 +668,7 @@ function parseCliArgs(argv) {
 
 const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
+  configureIpv4FirstDns();
   (async () => {
     const { regionSlug } = parseCliArgs(process.argv.slice(2));
     const result = await runSnapshotBuild({ regionSlug });
