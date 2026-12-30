@@ -1,8 +1,5 @@
 /* global self, caches, fetch, Response */
-const CACHE_NAME = 'tcnm-shell-v4';
-const RUNTIME_CACHE = 'tcnm-runtime-v3';
-const MAX_RUNTIME_ENTRIES = 180;
-const GEOCODER_HOST = 'photon.komoot.io';
+const CACHE_NAME = 'tcnm-shell-v7';
 
 const APP_SHELL = [
   './',
@@ -32,56 +29,154 @@ function offlineResponse() {
   });
 }
 
-async function trimCache(cacheName, maxEntries) {
-  const cache = await caches.open(cacheName);
-  const keys = await cache.keys();
-  const excess = keys.length - maxEntries;
-  if (excess <= 0) return;
-  await Promise.all(keys.slice(0, excess).map((key) => cache.delete(key)));
+function makeAbortError() {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err, request) {
+  return Boolean((request && request.signal && request.signal.aborted) || (err && err.name === 'AbortError'));
 }
 
 function isCacheableResponse(response) {
   return Boolean(response && response.ok && response.type !== 'opaque' && response.type !== 'error');
 }
 
-async function findCached(request) {
-  const direct = await caches.match(request, { ignoreVary: true });
-  if (direct) return direct;
-  if (typeof request !== 'string' && request.url) {
-    return caches.match(request.url, { ignoreVary: true });
+async function safeOpenCache(cacheName) {
+  try {
+    return await caches.open(cacheName);
+  } catch {
+    return null;
+  }
+}
+
+async function safePut(cacheName, key, response) {
+  const cache = await safeOpenCache(cacheName);
+  if (!cache) return false;
+  try {
+    await cache.put(key, response);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function safeMatchAny(request) {
+  try {
+    const direct = await caches.match(request, { ignoreVary: true });
+    if (direct) return direct;
+  } catch {
+    // Degrade gracefully when Cache Storage is unavailable or clearing.
+  }
+  if (typeof request !== 'string' && request && request.url) {
+    try {
+      return await caches.match(request.url, { ignoreVary: true });
+    } catch {
+      return undefined;
+    }
   }
   return undefined;
 }
 
-async function cacheExternalAsset(cache, url) {
+async function safeMatchIn(cacheName, key) {
+  const cache = await safeOpenCache(cacheName);
+  if (!cache) return undefined;
   try {
-    const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
-    if (isCacheableResponse(resp)) {
-      await cache.put(url, resp.clone());
+    return await cache.match(key, { ignoreVary: true });
+  } catch {
+    return undefined;
+  }
+}
+
+const STORAGE_RESTRICTION_ERRORS = new Set([
+  'QuotaExceededError',
+  'SecurityError',
+  'InvalidStateError'
+]);
+
+function isStorageRestrictionError(err) {
+  return Boolean(err && STORAGE_RESTRICTION_ERRORS.has(err.name));
+}
+
+async function openShellCacheForInstall() {
+  if (typeof caches === 'undefined' || typeof caches.open !== 'function') {
+    return null;
+  }
+  try {
+    return await caches.open(CACHE_NAME);
+  } catch (err) {
+    if (isStorageRestrictionError(err)) return null;
+    throw err;
+  }
+}
+
+async function fetchAppShellEntries() {
+  return Promise.all(APP_SHELL.map(async (assetUrl) => {
+    const resp = await fetch(assetUrl);
+    if (!isCacheableResponse(resp)) {
+      throw new Error(`App shell fetch failed (${resp ? resp.status : 'no response'}): ${assetUrl}`);
     }
+    return [assetUrl, resp];
+  }));
+}
+
+async function writeAppShellEntries(cache, entries) {
+  for (const [assetUrl, resp] of entries) {
+    try {
+      await cache.put(assetUrl, resp);
+    } catch (err) {
+      if (isStorageRestrictionError(err)) return;
+      throw err;
+    }
+  }
+}
+
+async function cacheExternalAsset(cache, url) {
+  let resp;
+  try {
+    resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
   } catch {
     // Allow install to succeed even if the CDN is unreachable.
+    return;
+  }
+  if (!isCacheableResponse(resp)) return;
+  try {
+    await cache.put(url, resp.clone());
+  } catch (err) {
+    if (isStorageRestrictionError(err)) return;
+    throw err;
   }
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
-    const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(APP_SHELL);
-    await Promise.all(EXTERNAL_PRECACHE.map((url) => cacheExternalAsset(cache, url)));
+    const shellEntries = await fetchAppShellEntries();
+    const cache = await openShellCacheForInstall();
+    if (cache) {
+      await writeAppShellEntries(cache, shellEntries);
+      await Promise.all(EXTERNAL_PRECACHE.map((url) => cacheExternalAsset(cache, url)));
+    }
     self.skipWaiting();
   })());
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys.map((key) => {
-      if (key !== CACHE_NAME && key !== RUNTIME_CACHE) {
-        return caches.delete(key);
-      }
-      return Promise.resolve();
-    }));
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map(async (key) => {
+        if (key !== CACHE_NAME) {
+          try {
+            await caches.delete(key);
+          } catch {
+            // Ignore deletion failures during activation.
+          }
+        }
+      }));
+    } catch {
+      // Ignore Cache Storage errors during activation.
+    }
     self.clients.claim();
   })());
 });
@@ -99,100 +194,87 @@ self.addEventListener('fetch', (event) => {
 
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
 
-  // Never persist geocoder queries or responses in Cache Storage.
-  if (url.hostname === GEOCODER_HOST) return;
-
-  // Same-origin: network-first for code/markup so updates propagate promptly, cache-first for icons.
+  // Same-origin app shell: network-first for code/markup, cache-first for static icons/assets.
   if (url.origin === self.location.origin) {
     const useNetworkFirst = request.mode === 'navigate' || NETWORK_FIRST_EXT.test(url.pathname);
     if (useNetworkFirst) {
-      event.respondWith((async () => {
+      let deferredTask = null;
+      const responsePromise = (async () => {
+        if (request.signal && request.signal.aborted) {
+          throw makeAbortError();
+        }
         try {
           const fresh = await fetch(request);
           if (isCacheableResponse(fresh)) {
-            try {
-              const cache = await caches.open(CACHE_NAME);
-              await cache.put(request, fresh.clone());
-            } catch {
-              // Storage quota or restriction; still return fresh response.
-            }
+            deferredTask = safePut(CACHE_NAME, request, fresh.clone());
           }
           return fresh;
-        } catch {
-          const cached = await findCached(request);
+        } catch (err) {
+          if (isAbortError(err, request)) throw err;
+          const cached = await safeMatchAny(request);
           if (cached) return cached;
           if (request.mode === 'navigate') {
-            const fallback = await caches.match('./index.html');
+            const fallback = await safeMatchIn(CACHE_NAME, './index.html');
             if (fallback) return fallback;
           }
           return offlineResponse();
         }
-      })());
+      })();
+      event.respondWith(responsePromise);
+      event.waitUntil(responsePromise.then(() => deferredTask, () => null));
       return;
     }
 
-    event.respondWith((async () => {
-      const cached = await findCached(request);
+    let deferredTask = null;
+    const responsePromise = (async () => {
+      const cached = await safeMatchAny(request);
       if (cached) return cached;
+      if (request.signal && request.signal.aborted) {
+        throw makeAbortError();
+      }
       try {
         const fresh = await fetch(request);
         if (isCacheableResponse(fresh)) {
-          try {
-            const cache = await caches.open(CACHE_NAME);
-            await cache.put(request, fresh.clone());
-          } catch {
-            // Storage quota or restriction; still return fresh response.
-          }
+          deferredTask = safePut(CACHE_NAME, request, fresh.clone());
         }
         return fresh;
-      } catch {
+      } catch (err) {
+        if (isAbortError(err, request)) throw err;
         return offlineResponse();
       }
-    })());
+    })();
+    event.respondWith(responsePromise);
+    event.waitUntil(responsePromise.then(() => deferredTask, () => null));
     return;
   }
 
-  // Pinned MapLibre assets: cache-first in shell cache so tile eviction never drops them.
+  // Pinned MapLibre assets: cache-first in shell cache for offline reloads.
   if (EXTERNAL_PRECACHE_SET.has(url.href)) {
-    event.respondWith((async () => {
-      const cached = await findCached(request);
+    let deferredTask = null;
+    const responsePromise = (async () => {
+      const cached = await safeMatchAny(request);
       if (cached) return cached;
+      if (request.signal && request.signal.aborted) {
+        throw makeAbortError();
+      }
       try {
-        const fresh = await fetch(url.href, { mode: 'cors', credentials: 'omit' });
+        const init = request.signal
+          ? { mode: 'cors', credentials: 'omit', signal: request.signal }
+          : { mode: 'cors', credentials: 'omit' };
+        const fresh = await fetch(url.href, init);
         if (isCacheableResponse(fresh)) {
-          try {
-            const cache = await caches.open(CACHE_NAME);
-            await cache.put(url.href, fresh.clone());
-          } catch {
-            // Storage quota or restriction; still return fresh response.
-          }
+          deferredTask = safePut(CACHE_NAME, url.href, fresh.clone());
         }
         return fresh;
-      } catch {
+      } catch (err) {
+        if (isAbortError(err, request)) throw err;
         return offlineResponse();
       }
-    })());
+    })();
+    event.respondWith(responsePromise);
+    event.waitUntil(responsePromise.then(() => deferredTask, () => null));
     return;
   }
 
-  // Other cross-origin GETs (tiles, etc.): respect HTTP cache headers, fall back to cache or 503 offline.
-  event.respondWith((async () => {
-    try {
-      const fresh = await fetch(request);
-      if (isCacheableResponse(fresh)) {
-        try {
-          const cache = await caches.open(RUNTIME_CACHE);
-          await cache.put(request, fresh.clone());
-          await trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
-        } catch {
-          // Storage quota or restriction; still return fresh response.
-        }
-      }
-      return fresh;
-    } catch {
-      const cached = await findCached(request);
-      if (cached) return cached;
-      return offlineResponse();
-    }
-  })());
+  // Bypass OSM tiles, Photon, Overpass, and all other cross-origin requests so the browser handles HTTP caching and aborts natively.
 });

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#f5f7fb" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://overpass-api.de https://overpass.private.coffee https://lz4.overpass-api.de https://photon.komoot.io https://tile.openstreetmap.org https://unpkg.com; font-src 'self' data:; worker-src 'self' blob:; child-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://overpass-api.de https://overpass.private.coffee https://photon.komoot.io https://tile.openstreetmap.org https://unpkg.com; font-src 'self' data:; worker-src 'self' blob:; child-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';" />
   <title>Trash Cans Near Me</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="icons/icon-32.png" />
@@ -17,7 +17,9 @@
 </head>
 <body>
   <div id="app">
-    <header>
+    <div id="fsTopZone" class="fs-top-zone" aria-hidden="true"></div>
+    <button id="fsHeaderToggle" type="button" class="fs-header-toggle" aria-label="Show search bar" aria-expanded="false" aria-controls="appHeader" hidden>Search</button>
+    <header id="appHeader">
       <h1 class="app-title">Trash Cans Near Me</h1>
       <form id="searchForm" class="search-wrap" role="search" novalidate>
         <input
@@ -60,7 +62,7 @@
           <div class="cache-controls">
             <button type="button" id="clearCacheBtn" class="secondary-btn">Clear cached data</button>
             <div id="clearCacheConfirm" class="cache-confirm" hidden>
-              <span>Remove saved bins and cached map tiles?</span>
+              <span>Remove saved bins and cached search results?</span>
               <div class="cache-confirm-actions">
                 <button type="button" id="confirmClearCacheBtn" class="danger-btn">Clear data</button>
                 <button type="button" id="cancelClearCacheBtn" class="secondary-btn">Cancel</button>
@@ -72,7 +74,7 @@
         <div class="settings-section shortcuts-section">
           <div class="settings-label">Keyboard shortcuts</div>
           <dl class="shortcut-list">
-            <div><dt><kbd>/</kbd></dt><dd>Focus search</dd></div>
+            <div><dt><kbd>/</kbd>, <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Focus search</dd></div>
             <div><dt><kbd>Alt</kbd>+<kbd>L</kbd></dt><dd>Current location</dd></div>
             <div><dt><kbd>Esc</kbd></dt><dd>Close panel or popup</dd></div>
           </dl>

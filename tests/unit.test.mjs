@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import {
   CATEGORY_META,
   classifyFeature,
+  compactProperties,
+  compactFeature,
   featureKey,
   mergeDedup,
   escapeHtml,
@@ -22,20 +26,36 @@ import {
   countByCategoryInBounds,
   filterAndSortNearest,
   isExpectedNetworkNoise,
+  classifyTileError,
   shouldShowGeoLink,
   buildWalkingDirectionsUrl,
   bboxesIntersect,
   extractTrailingStateCode,
   createQueueState,
+  buildCellsForBounds,
+  shouldSkipCellEntry,
+  canScheduleFollowupBatch,
+  createFollowupBatchScheduler,
+  recordCompletedSubBox,
   cancelQueuedCells,
   enqueueCellEntries,
   beginActiveCell,
   settleActiveCell,
   OVERPASS_ENDPOINTS,
+  loadStickyMirrorIndex,
+  saveStickyMirrorIndex,
   createOverpassMirrorState,
   getAvailableOverpassMirrors,
   getEarliestOverpassRetryMs,
+  relaxOverpassCooldownsForManualAction,
   isFailoverEligibleError,
+  isExpectedExhaustionError,
+  shouldLogCellFetchError,
+  formatOverpassBackoffMessage,
+  buildOverpassQuery,
+  buildCenterSubBox,
+  buildSubBoxCellId,
+  computeAdaptiveRetryCell,
   recordOverpassFailure,
   recordOverpassSuccess,
   resetOverpassMirrorState,
@@ -473,48 +493,79 @@ test('dedupeSuggestions keeps distinct nearby branches with different addresses'
   assert.equal(dedupeSuggestions([{ place: bostonPreset, score: 400 }], [bostonVenue]).length, 2);
 });
 
-test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => {
+test('Overpass mirror selection, cooldown caps, manual relaxation, sticky index, and reset', () => {
   assert.deepEqual(OVERPASS_ENDPOINTS, [
     'https://overpass-api.de/api/interpreter',
-    'https://overpass.private.coffee/api/interpreter',
-    'https://lz4.overpass-api.de/api/interpreter'
+    'https://overpass.private.coffee/api/interpreter'
   ]);
 
-  const state = createOverpassMirrorState();
+  const endpoints = ['https://m1.example/api', 'https://m2.example/api', 'https://m3.example/api'];
+  const state = createOverpassMirrorState(endpoints);
   const t0 = 100000;
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
   assert.equal(getEarliestOverpassRetryMs(state, t0), 0);
 
-  // 429 honors Retry-After and rotates starting mirror.
-  const d1 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[0], { status: 429, retryAfterMs: 12000 }, t0);
+  // 429 honors Retry-After (capped at 60s) and rotates starting mirror.
+  const d1 = recordOverpassFailure(state, endpoints[0], { status: 429, retryAfterMs: 12000 }, t0);
   assert.equal(d1, 12000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [
-    OVERPASS_ENDPOINTS[1],
-    OVERPASS_ENDPOINTS[2]
-  ]);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[1], endpoints[2]]);
 
-  // Network refusal cools down mirror 2; only mirror 3 stays eligible.
+  // Connection refusal starts at 20s and caps at 60s.
   const connErr = new TypeError('Failed to fetch');
   connErr.cause = { code: 'ECONNREFUSED' };
-  const d2 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[1], connErr, t0);
-  assert.equal(d2, 45000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [OVERPASS_ENDPOINTS[2]]);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0), 20000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 20000), 40000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 60000), 60000);
+  assert.equal(recordOverpassFailure(state, endpoints[1], connErr, t0 + 120000), 60000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), [endpoints[2]]);
 
-  // Mirror 3 timeout puts all mirrors on cooldown; earliest retry equals mirror 1's Retry-After.
-  const d3 = recordOverpassFailure(state, OVERPASS_ENDPOINTS[2], { name: 'AbortError', timedOut: true }, t0);
-  assert.equal(d3, 30000);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 5000), []);
-  assert.equal(getEarliestOverpassRetryMs(state, t0 + 5000), 7000);
+  // Timeout / 504 starts at 8s and caps at 30s.
+  assert.equal(recordOverpassFailure(state, endpoints[2], { name: 'AbortError', timedOut: true }, t0), 8000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 504 }, t0 + 8000), 16000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 408 }, t0 + 24000), 30000);
+  assert.equal(recordOverpassFailure(state, endpoints[2], { status: 504 }, t0 + 54000), 30000);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 1000), []);
+  assert.equal(getEarliestOverpassRetryMs(state, t0 + 1000), 11000);
 
-  // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking.
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [OVERPASS_ENDPOINTS[0]]);
-  recordOverpassSuccess(state, OVERPASS_ENDPOINTS[0]);
-  assert.equal(state.failures.has(OVERPASS_ENDPOINTS[0]), false);
-  assert.equal(state.cooldownUntil.has(OVERPASS_ENDPOINTS[0]), false);
+  // 429 without Retry-After starts at 15s and caps at 60s; Retry-After > 60s clamps to 60s.
+  const rlState = createOverpassMirrorState(['https://rl.example/api']);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 15000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 30000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 60000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429 }, t0), 60000);
+  assert.equal(recordOverpassFailure(rlState, 'https://rl.example/api', { status: 429, retryAfterMs: 180000 }, t0), 60000);
+
+  // Manual retry relaxation refuses mirrors cooled < 5s and unlocks mirrors cooled >= 5s.
+  const relaxState = createOverpassMirrorState(['https://a.example/api', 'https://b.example/api']);
+  recordOverpassFailure(relaxState, 'https://a.example/api', { status: 504 }, 10000);
+  recordOverpassFailure(relaxState, 'https://b.example/api', connErr, 10000);
+  assert.equal(relaxOverpassCooldownsForManualAction(relaxState, { minElapsedMs: 5000, now: 14999 }), false);
+  assert.equal(relaxOverpassCooldownsForManualAction(relaxState, { minElapsedMs: 5000, now: 15000 }), true);
+  assert.deepEqual(getAvailableOverpassMirrors(relaxState, 15000), ['https://a.example/api', 'https://b.example/api']);
+
+  // Once mirror 1 cooldown expires it becomes available again; success clears failure tracking and invokes onHealthy.
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0 + 12000), [endpoints[0]]);
+  let healthyIdx = -1;
+  recordOverpassSuccess(state, endpoints[0], { onHealthy: (idx) => { healthyIdx = idx; } });
+  assert.equal(healthyIdx, 0);
+  assert.equal(state.failures.has(endpoints[0]), false);
+  assert.equal(state.cooldownUntil.has(endpoints[0]), false);
+  assert.equal(state.lastFailureAt.has(endpoints[0]), false);
 
   resetOverpassMirrorState(state);
   assert.equal(state.nextIndex, 0);
-  assert.deepEqual(getAvailableOverpassMirrors(state, t0), OVERPASS_ENDPOINTS);
+  assert.deepEqual(getAvailableOverpassMirrors(state, t0), endpoints);
+
+  // Sticky mirror sessionStorage persistence validates index and age, and ignores throwing storage.
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  saveStickyMirrorIndex(storage, 1, t0);
+  assert.equal(loadStickyMirrorIndex(storage, 2, t0 + 1000), 1);
+  assert.equal(loadStickyMirrorIndex(storage, 2, t0 + 1000 * 60 * 31), 0);
+  assert.equal(loadStickyMirrorIndex(storage, 1, t0 + 1000), 0);
+  const broken = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } };
+  saveStickyMirrorIndex(broken, 1, t0);
+  assert.equal(loadStickyMirrorIndex(broken, 2, t0), 0);
 
   assert.equal(isFailoverEligibleError({ status: 429 }), true);
   assert.equal(isFailoverEligibleError({ status: 503 }), true);
@@ -523,10 +574,298 @@ test('Overpass mirror selection, cooldown skipping, recovery, and reset', () => 
   assert.equal(isFailoverEligibleError({ name: 'AbortError', timedOut: true }), true);
   assert.equal(isFailoverEligibleError({ message: 'net::ERR_CONNECTION_REFUSED' }), true);
   assert.equal(isFailoverEligibleError({ isInvalidPayload: true }), true);
+
+  assert.equal(isExpectedExhaustionError({ status: 429 }), true);
+  assert.equal(isExpectedExhaustionError({ status: 504 }), true);
+  assert.equal(isExpectedExhaustionError({ status: 408 }), true);
+  assert.equal(isExpectedExhaustionError({ name: 'AbortError', timedOut: true }), true);
+  assert.equal(isExpectedExhaustionError({ message: 'net::ERR_CONNECTION_REFUSED' }), true);
+  assert.equal(isExpectedExhaustionError({ status: 500 }), false);
+  assert.equal(isExpectedExhaustionError({ status: 400 }), false);
+
+  assert.equal(shouldLogCellFetchError({ status: 429 }), false);
+  assert.equal(shouldLogCellFetchError({ name: 'AbortError' }), false);
+  assert.equal(shouldLogCellFetchError({ offline: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allRateLimited: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allExpectedFailures: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, coolingDown: true }), false);
+  assert.equal(shouldLogCellFetchError({ allMirrorsUnavailable: true, allRateLimited: false, allExpectedFailures: false }), true);
+  assert.equal(shouldLogCellFetchError({ status: 400 }), true);
+  assert.equal(shouldLogCellFetchError({ status: 500 }), true);
 });
 
-test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offline/abort/all-cooling', async () => {
-  const bbox = [-71.1, 42.3, -71.0, 42.4];
+test('compact merged Overpass QL covers all 4 bin categories and adaptive sub-box shrinks on 504/timeout', () => {
+  const q = buildOverpassQuery([-71.08, 42.34, -71.04, 42.38], 12, 4194304);
+  assert.ok(q.startsWith('[out:json][timeout:12][maxsize:4194304][bbox:42.34,-71.08,42.38,-71.04];'), q);
+  assert.ok(q.endsWith('out body qt;'), q);
+  assert.equal((q.match(/\[bbox:/g) || []).length, 1);
+
+  const amenityMatch = q.match(/node\["amenity"~"([^"]+)"\];/);
+  const vendingMatch = q.match(/node\["vending"~"([^"]+)"\];/);
+  assert.ok(amenityMatch, q);
+  assert.ok(vendingMatch, q);
+  assert.ok(q.includes('node["vending:excrement_bags"="yes"];'), q);
+  const amenityRe = new RegExp(amenityMatch[1]);
+  const vendingRe = new RegExp(vendingMatch[1]);
+  for (const val of ['waste_basket', 'recycling', 'waste_disposal']) {
+    assert.equal(amenityRe.test(val), true, val);
+  }
+  assert.equal(amenityRe.test('bench'), false);
+  for (const val of ['excrement_bags', 'dog_excrement_bags', 'dog_waste_bags', 'pet_waste_bags', 'waste_bags', 'drinks; excrement_bags']) {
+    assert.equal(vendingRe.test(val), true, val);
+  }
+  assert.equal(vendingRe.test('drinks'), false);
+
+  // Adaptive sub-box shrinks 0.04° -> 0.02° around viewport center (including near a cell edge).
+  const cell = { id: '-1777:1058', bbox: [-71.08, 42.34, -71.04, 42.38], force: true, retries: 0 };
+  const sub = buildCenterSubBox(cell.bbox, 0.02, [-71.055, 42.3401]);
+  assert.ok(sub);
+  assert.ok(Math.abs((sub[2] - sub[0]) - 0.02) < 1e-6);
+  assert.ok(Math.abs((sub[3] - sub[1]) - 0.02) < 1e-6);
+  assert.ok(sub[0] >= cell.bbox[0] && sub[2] <= cell.bbox[2]);
+  assert.ok(sub[1] >= cell.bbox[1] && sub[3] <= cell.bbox[3]);
+  assert.equal(buildCenterSubBox(sub, 0.02), null);
+
+  const retrySub = computeAdaptiveRetryCell(cell, { allMirrorsUnavailable: true, lastStatus: 504 }, [-71.055, 42.361]);
+  assert.equal(retrySub.isSubBox, true);
+  assert.equal(retrySub.parentId, cell.id);
+  assert.equal(retrySub.id, buildSubBoxCellId(cell.id, retrySub.bbox));
+  assert.notEqual(retrySub.id, cell.id);
+  assert.ok(retrySub.id.startsWith(`${cell.id}:sub:`));
+  assert.equal(retrySub.retries, 1);
+  assert.ok(Math.abs((retrySub.bbox[2] - retrySub.bbox[0]) - 0.02) < 1e-6);
+
+  // Distinct sub-box ID never collides with parent cell ID in queue state and does not mark parent complete.
+  const qState = createQueueState();
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 1);
+  const parentToken = beginActiveCell(qState, qState.queue.shift(), new AbortController());
+  settleActiveCell(qState, parentToken);
+  assert.equal(enqueueCellEntries(qState, [retrySub], { prioritize: true, force: true }), 1);
+  assert.equal(qState.requestedCells.has(retrySub.id), true);
+  assert.equal(qState.requestedCells.has(cell.id), false);
+  // Auto-enqueue (e.g. moveend) skips parent cell while its sub-box retry is queued.
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 0);
+
+  const subToken = beginActiveCell(qState, qState.queue.shift(), new AbortController());
+  // Auto-enqueue also skips parent cell while its sub-box retry is active.
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 0);
+  // Repeat search targeting parent ID keeps the active sub-box running without double-fetching.
+  assert.equal(cancelQueuedCells(qState, { includeForced: true, abortActive: true, keepCellIds: new Set([cell.id]) }).keptActive, true);
+  settleActiveCell(qState, subToken);
+  assert.equal(qState.requestedCells.has(retrySub.id), false);
+  const t0 = 1000000;
+  qState.completedCells.set(retrySub.id, t0);
+  recordCompletedSubBox(qState, cell.id, retrySub.bbox, t0);
+  assert.equal(qState.completedCells.has(cell.id), false);
+
+  // Auto-re-enqueue while centered inside the recent sub-box skips the parent cell (avoids immediate refetch loop).
+  const insideCenter = [(retrySub.bbox[0] + retrySub.bbox[2]) / 2, (retrySub.bbox[1] + retrySub.bbox[3]) / 2];
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: insideCenter, now: t0 + 1000 }), 0);
+
+  // Panning to the unqueried portion of the parent 0.04° cell, waiting past hold, or forcing allows refetch.
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: [-71.075, 42.375], now: t0 + 1000 }), 1);
+  qState.queue.length = 0;
+  qState.requestedCells.clear();
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: insideCenter, now: t0 + 61000 }), 1);
+  qState.queue.length = 0;
+  qState.requestedCells.clear();
+  recordCompletedSubBox(qState, cell.id, retrySub.bbox, t0);
+  assert.equal(enqueueCellEntries(qState, [cell], { force: true, viewCenter: insideCenter, now: t0 + 1000 }), 1);
+
+  // Already-shrunk sub-box does not loop or shrink again.
+  assert.equal(computeAdaptiveRetryCell(retrySub, { allMirrorsUnavailable: true, lastStatus: 504 }), null);
+
+  // Non-timeout mirror exhaustion still allows one regular retry.
+  const retrySame = computeAdaptiveRetryCell(cell, { allMirrorsUnavailable: true, allRateLimited: true });
+  assert.equal(retrySame.isSubBox, undefined);
+  assert.equal(retrySame.retries, 1);
+  assert.deepEqual(retrySame.bbox, cell.bbox);
+});
+
+test('buildCellsForBounds stays bounded on world-scale boxes and handles edge inputs', () => {
+  const worldCells = buildCellsForBounds([-180, -85, 180, 85], [-71.057, 42.3601]);
+  assert.equal(worldCells.length, 4);
+  // Closest cell must be centered around Boston (-71.057, 42.3601).
+  const [cw, cs, ce, cn] = worldCells[0].bbox;
+  assert.ok(-71.057 >= cw && -71.057 <= ce, worldCells[0]);
+  assert.ok(42.3601 >= cs && 42.3601 <= cn, worldCells[0]);
+
+  const continental = buildCellsForBounds({ west: -130, south: 20, east: -60, north: 55 });
+  assert.equal(continental.length, 4);
+
+  assert.deepEqual(buildCellsForBounds(null), []);
+  assert.deepEqual(buildCellsForBounds([NaN, 0, 1, 1]), []);
+});
+
+test('buildCellsForBounds excludes completed, requested, and sub-box-held cells before slicing', () => {
+  const bostonWide = [-71.22, 42.27, -70.90, 42.45]; // 9 x 6 = 54 cells at 0.04°
+  const center = [-71.06, 42.36];
+  const all54 = buildCellsForBounds(bostonWide, center, { maxCells: 100 });
+  assert.equal(all54.length, 54);
+
+  const state = createQueueState();
+  const skip = (cell) => shouldSkipCellEntry(state, cell, { force: false, viewCenter: center, now: 1000 });
+
+  const batch1 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch1.map((c) => c.id), all54.slice(0, 4).map((c) => c.id));
+
+  // Mark batch 1 completed; batch 2 must advance to cells 5-8 rather than repeating 1-4.
+  for (const cell of batch1) state.completedCells.set(cell.id, 1000);
+  const batch2 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch2.map((c) => c.id), all54.slice(4, 8).map((c) => c.id));
+
+  // Mark batch 2 requested; batch 3 must advance to cells 9-12.
+  for (const cell of batch2) state.requestedCells.add(cell.id);
+  const batch3 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch3.map((c) => c.id), all54.slice(8, 12).map((c) => c.id));
+
+  // Sub-box-held parent is skipped before slicing on auto-fetch, but eligible when forced.
+  const heldCell = batch3[0];
+  const [hw, hs, he, hn] = heldCell.bbox;
+  const heldCenter = [(hw + he) / 2, (hs + hn) / 2];
+  recordCompletedSubBox(state, heldCell.id, heldCell.bbox, 1000);
+  const skipAutoHeld = (cell) => shouldSkipCellEntry(state, cell, { force: false, viewCenter: heldCenter, now: 2000 });
+  const skipForcedHeld = (cell) => shouldSkipCellEntry(state, cell, { force: true, viewCenter: heldCenter, now: 2000 });
+  const autoWithoutHeld = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skipAutoHeld });
+  assert.equal(autoWithoutHeld.some((c) => c.id === heldCell.id), false);
+  assert.deepEqual(autoWithoutHeld.map((c) => c.id), all54.slice(9, 13).map((c) => c.id));
+  const forcedWithHeld = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skipForcedHeld });
+  assert.equal(forcedWithHeld[0].id, heldCell.id);
+
+  // World-scale bounds with filtering remain capped to the 5x5 center window (25 cells total).
+  const worldDone = new Set();
+  let totalWorldPicked = 0;
+  for (let i = 0; i < 10; i++) {
+    const next = buildCellsForBounds([-180, -85, 180, 85], center, {
+      shouldSkipCell: (c) => worldDone.has(c.id)
+    });
+    if (!next.length) break;
+    next.forEach((c) => worldDone.add(c.id));
+    totalWorldPicked += next.length;
+  }
+  assert.equal(totalWorldPicked, 25);
+});
+
+test('follow-up batch scheduler paces healthy views and stops on error, cooldown, zoom-out, or generation bump', () => {
+  const base = {
+    online: true,
+    zoom: 13,
+    minFetchZoom: 12,
+    backoffUntilMs: 0,
+    earliestMirrorRetryMs: 0,
+    now: 5000,
+    activeToken: null,
+    queueLength: 0,
+    hadError: false,
+    expectedGen: 1,
+    currentGen: 1,
+    followupCount: 0,
+    maxFollowupBatches: 3
+  };
+  assert.equal(canScheduleFollowupBatch(base), true);
+  assert.equal(canScheduleFollowupBatch({ ...base, online: false }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, zoom: 11.9 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, backoffUntilMs: 5001 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, earliestMirrorRetryMs: 250 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, activeToken: { id: 'a' } }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, queueLength: 1 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, hadError: true }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, expectedGen: 1, currentGen: 2 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, followupCount: 3 }), false);
+
+  let nextId = 1;
+  const timers = new Map();
+  const scheduler = createFollowupBatchScheduler({
+    delayMs: 600,
+    maxBatches: 3,
+    setTimer: (fn) => {
+      const id = nextId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    }
+  });
+  const fireAll = () => {
+    const callbacks = [...timers.values()];
+    timers.clear();
+    callbacks.forEach((fn) => fn());
+  };
+
+  let currentGen = 1;
+  let healthy = true;
+  let fired = 0;
+
+  // Schedules up to maxBatches (3), deduplicating concurrent schedule calls.
+  for (let i = 0; i < 3; i++) {
+    assert.equal(scheduler.schedule({
+      canContinue: () => healthy,
+      expectedGen: currentGen,
+      getCurrentGen: () => currentGen,
+      onFire: () => { fired += 1; }
+    }), true);
+    assert.equal(scheduler.schedule({
+      canContinue: () => healthy,
+      expectedGen: currentGen,
+      getCurrentGen: () => currentGen,
+      onFire: () => { fired += 1; }
+    }), false);
+    assert.equal(scheduler.isPending(), true);
+    fireAll();
+    assert.equal(scheduler.isPending(), false);
+  }
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 3);
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), false);
+
+  // Resetting for a new view or Retry re-enables scheduling; mid-delay error prevents firing.
+  scheduler.cancel({ resetCount: true });
+  assert.equal(scheduler.getCount(), 0);
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  healthy = false;
+  fireAll();
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 0);
+
+  // Mid-delay generation bump prevents firing.
+  healthy = true;
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  currentGen += 1;
+  fireAll();
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 0);
+
+  // Explicit cancel clears pending timer immediately.
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  assert.equal(timers.size, 1);
+  scheduler.cancel();
+  assert.equal(timers.size, 0);
+  assert.equal(scheduler.isPending(), false);
+});
+
+test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses expected exhaustions', async () => {
+  const bbox = [-71.08, 42.34, -71.04, 42.38];
   const makeOk = (id, lat, lon) => ({
     ok: true,
     status: 200,
@@ -540,39 +879,54 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
   });
 
   // Failover: 429 on mirror 1, ERR_CONNECTION_REFUSED on mirror 2, success on mirror 3.
+  const mirrors = ['https://m1.example/api', 'https://m2.example/api', 'https://m3.example/api'];
   let now = 500000;
-  const state = createOverpassMirrorState();
+  const state = createOverpassMirrorState(mirrors);
   const seen = [];
+  let capturedBody = '';
+  let healthyIndex = -1;
   const features = await fetchOverpassWithFailover(bbox, {
     state,
+    timeoutMs: 15000,
     nowFn: () => now,
     isOnline: () => true,
-    fetchImpl: async (url) => {
+    onHealthy: (idx) => { healthyIndex = idx; },
+    fetchImpl: async (url, init) => {
       seen.push(url);
-      if (url === OVERPASS_ENDPOINTS[0]) return makeStatus(429, 20);
-      if (url === OVERPASS_ENDPOINTS[1]) {
-        const err = new TypeError('ERR_CONNECTION_REFUSED');
-        throw err;
+      capturedBody = String(init?.body || '');
+      if (url === mirrors[0]) return makeStatus(429, 20);
+      if (url === mirrors[1]) {
+        throw new TypeError('ERR_CONNECTION_REFUSED');
       }
       return makeOk(77, 42.3601, -71.0572);
     }
   });
-  assert.deepEqual(seen, OVERPASS_ENDPOINTS);
+  assert.deepEqual(seen, mirrors);
+  assert.equal(healthyIndex, 2);
+  const decodedBody = decodeURIComponent(capturedBody.replace(/\+/g, ' '));
+  assert.ok(decodedBody.includes('[timeout:12]'), capturedBody);
+  assert.ok(decodedBody.includes('[maxsize:4194304]'), capturedBody);
+  assert.ok(decodedBody.includes('[bbox:42.34,-71.08,42.38,-71.04]'), capturedBody);
+  assert.ok(decodedBody.includes('out body qt;'), capturedBody);
   assert.equal(features.length, 1);
   assert.equal(features[0].properties['@id'], 'node/77');
 
   // Subsequent fetch stays on healthy mirror 3 without probing cooled-down mirrors.
   const seen2 = [];
+  let capturedBody2 = '';
   await fetchOverpassWithFailover(bbox, {
     state,
+    timeoutMs: 12000,
     nowFn: () => now + 1000,
     isOnline: () => true,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       seen2.push(url);
+      capturedBody2 = String(init?.body || '');
       return makeOk(78, 42.3602, -71.0573);
     }
   });
-  assert.deepEqual(seen2, [OVERPASS_ENDPOINTS[2]]);
+  assert.deepEqual(seen2, [mirrors[2]]);
+  assert.ok(decodeURIComponent(capturedBody2).includes('[timeout:9]'), capturedBody2);
 
   // Timeout on mirror 1 fails over to mirror 2 without aborting parent controller.
   const timeoutState = createOverpassMirrorState();
@@ -599,6 +953,35 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
   assert.deepEqual(timeoutCalls, [OVERPASS_ENDPOINTS[0], OVERPASS_ENDPOINTS[1]]);
   assert.equal(timeoutRes[0].properties['@id'], 'node/88');
 
+  // Mixed 429 + 504 exhaustion is marked allExpectedFailures so console warning is suppressed.
+  const expectedState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: expectedState,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async (url) => url === OVERPASS_ENDPOINTS[0] ? makeStatus(429, 10) : makeStatus(504)
+    }),
+    (err) => err.allMirrorsUnavailable === true &&
+      err.allRateLimited === false &&
+      err.allExpectedFailures === true &&
+      shouldLogCellFetchError(err) === false
+  );
+
+  // Exhaustion containing HTTP 500 remains loggable.
+  const serverErrState = createOverpassMirrorState();
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state: serverErrState,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async (url) => url === OVERPASS_ENDPOINTS[0] ? makeStatus(429, 10) : makeStatus(500)
+    }),
+    (err) => err.allMirrorsUnavailable === true &&
+      err.allExpectedFailures === false &&
+      shouldLogCellFetchError(err) === true
+  );
+
   // All mirrors returning 429 yields allMirrorsUnavailable + allRateLimited + shortest Retry-After.
   const rlState = createOverpassMirrorState();
   await assert.rejects(
@@ -608,7 +991,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
       isOnline: () => true,
       fetchImpl: async (url) => makeStatus(429, url === OVERPASS_ENDPOINTS[1] ? 10 : 60)
     }),
-    (err) => err.allMirrorsUnavailable === true && err.allRateLimited === true && err.retryAfterMs === 10000
+    (err) => err.allMirrorsUnavailable === true && err.allRateLimited === true && err.allExpectedFailures === true && err.retryAfterMs === 10000
   );
 
   // Calling again while all mirrors are cooling down makes zero network calls.
@@ -675,7 +1058,7 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
         return makeStatus(400);
       }
     }),
-    (err) => err.status === 400
+    (err) => err.status === 400 && shouldLogCellFetchError(err) === true
   );
   assert.deepEqual(badCalls, [OVERPASS_ENDPOINTS[0]]);
   assert.equal(badState.cooldownUntil.size, 0);
@@ -685,4 +1068,395 @@ test('fetchOverpassWithFailover rotates on 429/network/timeout and respects offl
     buildWalkingDirectionsUrl(42.3601, -71.0572),
     'https://www.google.com/maps/dir/?api=1&destination=42.3601,-71.0572&travelmode=walking'
   );
+});
+
+test('compactProperties whitelists rendered tags and keeps legacy classification compatible', () => {
+  const raw = {
+    '@id': 'node/555',
+    __cell: '-711:423',
+    source: 'OpenStreetMap',
+    name: 'Park Bin',
+    amenity: 'recycling',
+    operator: 'City DPW',
+    access: 'yes',
+    note: 'Near fountain',
+    'recycling:cans': 'yes',
+    'recycling:plastic_bottles': '1',
+    'recycling:glass_bottles': 'no',
+    'vending:excrement_bags': 'no',
+    check_date: '2026-01-01',
+    'survey:date': '2025-12-10',
+    'addr:street': 'Main St',
+    colour: 'green',
+    material: 'metal',
+    'brand:wikidata': 'Q12345',
+    empty_tag: ''
+  };
+  const compacted = compactProperties(raw);
+  assert.deepEqual(compacted, {
+    '@id': 'node/555',
+    __cell: '-711:423',
+    __class: 'recycling',
+    source: 'OpenStreetMap',
+    name: 'Park Bin',
+    amenity: 'recycling',
+    operator: 'City DPW',
+    access: 'yes',
+    note: 'Near fountain',
+    'recycling:cans': 'yes',
+    'recycling:plastic_bottles': '1'
+  });
+
+  // Legacy feature classified from a non-whitelisted category tag preserves __class.
+  const legacy = compactFeature({
+    type: 'Feature',
+    properties: { '@id': 'node/9', __cell: '0:0', category: 'bag', colour: 'pink', 'vending:excrement_bags': 'yes' },
+    geometry: { type: 'Point', coordinates: [-71.05, 42.36] }
+  });
+  assert.equal(legacy.properties.__class, 'bag');
+  assert.equal(legacy.properties['vending:excrement_bags'], 'yes');
+  assert.equal(legacy.properties.colour, undefined);
+  assert.equal(legacy.properties.category, undefined);
+  assert.deepEqual(legacy.geometry.coordinates, [-71.05, 42.36]);
+});
+
+test('classifyTileError classifies OSM 429 and 403 tile responses only', () => {
+  assert.equal(classifyTileError({ sourceId: 'osm', error: { status: 429 } }).kind, 'rate_limit');
+  assert.equal(classifyTileError({ error: { status: 403, url: 'https://tile.openstreetmap.org/14/1/2.png' } }).kind, 'forbidden');
+  assert.equal(classifyTileError({ sourceId: 'bins', error: { status: 500 } }), null);
+  assert.equal(classifyTileError({ sourceId: 'osm', error: { status: 500 } }), null);
+  assert.equal(classifyTileError(null), null);
+});
+
+test('fetchOverpassWithFailover recovers cleanly after transient ERR_INSUFFICIENT_RESOURCES cooldown', async () => {
+  const bbox = [-71.1, 42.3, -71.0, 42.4];
+  const state = createOverpassMirrorState();
+  let now = 1000000;
+
+  // Both mirrors transiently hit resource pressure -> cools down for 45s (not permanent).
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state,
+      nowFn: () => now,
+      isOnline: () => true,
+      fetchImpl: async () => {
+        throw new TypeError('net::ERR_INSUFFICIENT_RESOURCES');
+      }
+    }),
+    (err) => err.allMirrorsUnavailable === true && err.allExpectedFailures === true && shouldLogCellFetchError(err) === false
+  );
+
+  // While cooling down, zero probes run.
+  let probeCount = 0;
+  await assert.rejects(
+    () => fetchOverpassWithFailover(bbox, {
+      state,
+      nowFn: () => now + 5000,
+      isOnline: () => true,
+      fetchImpl: async () => {
+        probeCount += 1;
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ elements: [] }) };
+      }
+    }),
+    (err) => err.coolingDown === true && err.retryAfterMs > 0
+  );
+  assert.equal(probeCount, 0);
+
+  // Once cooldown elapses, request succeeds and clears failure tracking.
+  const recovered = await fetchOverpassWithFailover(bbox, {
+    state,
+    nowFn: () => now + 200000,
+    isOnline: () => true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ elements: [{ type: 'node', id: 404, lat: 42.36, lon: -71.05, tags: { amenity: 'waste_basket' } }] })
+    })
+  });
+  assert.equal(recovered.length, 1);
+  assert.equal(state.cooldownUntil.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.equal(state.failures.has(OVERPASS_ENDPOINTS[0]), false);
+  assert.deepEqual(getAvailableOverpassMirrors(state, now + 200000), OVERPASS_ENDPOINTS);
+});
+
+test('formatOverpassBackoffMessage reports retry reason and rounded seconds', () => {
+  assert.equal(formatOverpassBackoffMessage('rate_limit', 12000), 'Overpass servers are rate limited. Retrying in 12s.');
+  assert.equal(formatOverpassBackoffMessage('timeout', 4100), 'Overpass servers timed out. Retrying in 5s.');
+  assert.equal(formatOverpassBackoffMessage('unavailable', 0), 'All Overpass servers are unavailable. Retrying in 1s.');
+  assert.equal(formatOverpassBackoffMessage('failed', 9500), 'Overpass fetch failed. Retrying in 10s.');
+  assert.equal(formatOverpassBackoffMessage(null, 2500), 'Overpass fetch failed. Retrying in 3s.');
+});
+
+test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tiles, Photon, Overpass, and other cross-origin requests', async () => {
+  const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
+
+  function createSwHarness({
+    cacheThrows = false,
+    cachesMissing = false,
+    openError = null,
+    putError = null,
+    initialCaches = {}
+  } = {}) {
+    const listeners = new Map();
+    const store = new Map();
+    for (const [k, v] of Object.entries(initialCaches)) {
+      store.set(k, new Map(Object.entries(v)));
+    }
+    const stats = { fetchCalls: 0, putCalls: 0, skipWaitingCalls: 0, deletedCaches: [] };
+
+    function getCache(name) {
+      if (!store.has(name)) store.set(name, new Map());
+      const map = store.get(name);
+      return {
+        async match(key) {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          return map.get(typeof key === 'string' ? key : key.url);
+        },
+        async put(key, resp) {
+          if (putError) throw putError;
+          if (cacheThrows) throw new Error('QuotaExceededError');
+          stats.putCalls += 1;
+          map.set(typeof key === 'string' ? key : key.url, resp);
+        },
+        async addAll() {
+          if (cacheThrows) throw new Error('QuotaExceededError');
+        }
+      };
+    }
+
+    let fetchImpl = async () => new Response('ok', { status: 200 });
+    const sandbox = {
+      self: {
+        location: { origin: 'https://example.test' },
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        skipWaiting() { stats.skipWaitingCalls += 1; },
+        clients: { claim() {} }
+      },
+      caches: cachesMissing ? undefined : {
+        async open(name) {
+          if (openError) throw openError;
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          return getCache(name);
+        },
+        async match(key) {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          const k = typeof key === 'string' ? key : key.url;
+          for (const map of store.values()) {
+            if (map.has(k)) return map.get(k);
+          }
+          return undefined;
+        },
+        async keys() {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          return [...store.keys()];
+        },
+        async delete(name) {
+          if (cacheThrows) throw new Error('CacheStorage unavailable');
+          stats.deletedCaches.push(name);
+          return store.delete(name);
+        }
+      },
+      fetch: (...args) => {
+        stats.fetchCalls += 1;
+        return fetchImpl(...args);
+      },
+      Response,
+      URL,
+      Set,
+      Map,
+      Promise,
+      console
+    };
+    vm.runInNewContext(swSource, sandbox);
+    const onInstall = listeners.get('install');
+    const onFetch = listeners.get('fetch');
+    const onActivate = listeners.get('activate');
+
+    async function install() {
+      const waits = [];
+      onInstall({ waitUntil(p) { waits.push(p); } });
+      await Promise.all(waits);
+    }
+
+    async function dispatch(url, { method = 'GET', mode = 'cors', signal = null } = {}) {
+      let syncOpen = true;
+      let respPromise = null;
+      const waits = [];
+      const evt = {
+        request: { url, method, mode, ...(signal ? { signal } : {}) },
+        respondWith(p) {
+          assert.equal(syncOpen, true);
+          respPromise = p;
+        },
+        waitUntil(p) {
+          assert.equal(syncOpen, true);
+          waits.push(p);
+        }
+      };
+      onFetch(evt);
+      syncOpen = false;
+      if (!respPromise) return null;
+      try {
+        const resp = await respPromise;
+        await Promise.all(waits);
+        return resp;
+      } catch (err) {
+        await Promise.all(waits);
+        throw err;
+      }
+    }
+
+    async function activate() {
+      const waits = [];
+      onActivate({ waitUntil(p) { waits.push(p); } });
+      await Promise.all(waits);
+    }
+
+    return { store, stats, install, dispatch, activate, setFetch: (fn) => { fetchImpl = fn; } };
+  }
+
+  // (a) OSM tiles, Photon, Overpass, and other cross-origin requests bypass SW completely (no respondWith, no SW fetch).
+  const bypass = createSwHarness();
+  const bypassUrls = [
+    'https://tile.openstreetmap.org/14/4958/6055.png',
+    'https://photon.komoot.io/api/?q=Boston',
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://other.example/resource.json'
+  ];
+  for (const url of bypassUrls) {
+    assert.equal(await bypass.dispatch(url), null, `expected bypass for ${url}`);
+  }
+  assert.equal(bypass.stats.fetchCalls, 0);
+  assert.equal(bypass.store.size, 0);
+
+  // (b) Activate cleans legacy shell and runtime caches while keeping tcnm-shell-v7.
+  const cleanup = createSwHarness({
+    initialCaches: {
+      'tcnm-shell-v6': { 'https://example.test/index.html': new Response('old') },
+      'tcnm-runtime-v3': { 'https://tile.openstreetmap.org/14/1/1.png': new Response('tile') },
+      'tcnm-shell-v7': { 'https://example.test/index.html': new Response('new') }
+    }
+  });
+  await cleanup.activate();
+  assert.deepEqual(cleanup.stats.deletedCaches.sort(), ['tcnm-runtime-v3', 'tcnm-shell-v6']);
+  assert.equal(cleanup.store.has('tcnm-shell-v7'), true);
+
+  // (c) Shell assets cache in tcnm-shell-v7 and fall back to Cache Storage or 503 Offline when disconnected.
+  const shell = createSwHarness();
+  shell.setFetch(async (reqOrUrl) => {
+    const u = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
+    return new Response(`fresh:${u}`, { status: 200 });
+  });
+  const htmlResp = await shell.dispatch('https://example.test/index.html', { mode: 'navigate' });
+  assert.equal(htmlResp.status, 200);
+  assert.equal(await htmlResp.text(), 'fresh:https://example.test/index.html');
+  assert.equal(shell.store.get('tcnm-shell-v7').has('https://example.test/index.html'), true);
+
+  const mlUrl = 'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js';
+  const mlResp = await shell.dispatch(mlUrl);
+  assert.equal(mlResp.status, 200);
+  assert.equal(shell.store.get('tcnm-shell-v7').has(mlUrl), true);
+
+  // Second request for pinned MapLibre asset serves from shell cache without fetching.
+  const fetchesBefore = shell.stats.fetchCalls;
+  assert.equal((await shell.dispatch(mlUrl)).status, 200);
+  assert.equal(shell.stats.fetchCalls, fetchesBefore);
+
+  // Offline serves cached shell HTML and returns 503 Offline for uncached same-origin asset.
+  shell.setFetch(async () => { throw new TypeError('Failed to fetch'); });
+  const offlineHtml = await shell.dispatch('https://example.test/index.html', { mode: 'navigate' });
+  assert.equal(offlineHtml.status, 200);
+  const offlineMiss = await shell.dispatch('https://example.test/icons/missing.png');
+  assert.equal(offlineMiss.status, 503);
+  assert.equal(offlineMiss.statusText, 'Offline');
+
+  // (d) Cache API failures degrade to live network fetch without 503 (Offline).
+  const throwing = createSwHarness({ cacheThrows: true });
+  throwing.setFetch(async () => new Response('live', { status: 200 }));
+  assert.equal((await throwing.dispatch('https://example.test/index.html')).status, 200);
+  assert.equal((await throwing.dispatch(mlUrl)).status, 200);
+
+  // (e) Aborted same-origin and pinned external requests propagate AbortError cleanly.
+  const aborted = createSwHarness();
+  const preCtrl = new AbortController();
+  preCtrl.abort();
+  await assert.rejects(
+    () => aborted.dispatch('https://example.test/main.js', { signal: preCtrl.signal }),
+    (err) => err.name === 'AbortError'
+  );
+  await assert.rejects(
+    () => aborted.dispatch(mlUrl, { signal: preCtrl.signal }),
+    (err) => err.name === 'AbortError'
+  );
+  assert.equal(aborted.stats.fetchCalls, 0);
+
+  const liveCtrl = new AbortController();
+  aborted.setFetch(async (_req, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => {
+      const e = new Error('The operation was aborted.');
+      e.name = 'AbortError';
+      reject(e);
+    }, { once: true });
+  }));
+  const pending = aborted.dispatch(mlUrl, { signal: liveCtrl.signal });
+  setTimeout(() => liveCtrl.abort(), 10);
+  await assert.rejects(() => pending, (err) => err.name === 'AbortError');
+
+  // (f) Install rejects and skips skipWaiting() on any APP_SHELL network failure or non-OK response.
+  const makeNamedError = (name, message = name) => {
+    const err = new Error(message);
+    err.name = name;
+    return err;
+  };
+
+  const netFailInstall = createSwHarness();
+  netFailInstall.setFetch(async (url) => {
+    if (url === './main.js') throw new TypeError('Failed to fetch');
+    return new Response('ok', { status: 200 });
+  });
+  await assert.rejects(() => netFailInstall.install(), /Failed to fetch/);
+  assert.equal(netFailInstall.stats.skipWaitingCalls, 0);
+
+  const http500Install = createSwHarness();
+  http500Install.setFetch(async (url) => new Response('err', { status: url === './styles.css' ? 500 : 200 }));
+  await assert.rejects(() => http500Install.install(), /App shell fetch failed \(500\): \.\/styles\.css/);
+  assert.equal(http500Install.stats.skipWaitingCalls, 0);
+
+  const http404Install = createSwHarness();
+  http404Install.setFetch(async (url) => new Response('missing', { status: url === './icons/icon-32.png' ? 404 : 200 }));
+  await assert.rejects(() => http404Install.install(), /App shell fetch failed \(404\): \.\/icons\/icon-32\.png/);
+  assert.equal(http404Install.stats.skipWaitingCalls, 0);
+
+  // (g) Storage-restriction errors after successful downloads still complete install and call skipWaiting().
+  for (const opts of [
+    { cachesMissing: true },
+    { openError: makeNamedError('SecurityError') },
+    { putError: makeNamedError('QuotaExceededError') },
+    { putError: makeNamedError('SecurityError') },
+    { putError: makeNamedError('InvalidStateError') }
+  ]) {
+    const restricted = createSwHarness(opts);
+    restricted.setFetch(async () => new Response('ok', { status: 200 }));
+    await restricted.install();
+    assert.equal(restricted.stats.skipWaitingCalls, 1, `expected install to finish for ${JSON.stringify(opts)}`);
+  }
+
+  // Unexpected non-storage write errors still reject install without calling skipWaiting().
+  const badWrite = createSwHarness({ putError: new Error('Unexpected cache failure') });
+  badWrite.setFetch(async () => new Response('ok', { status: 200 }));
+  await assert.rejects(() => badWrite.install(), /Unexpected cache failure/);
+  assert.equal(badWrite.stats.skipWaitingCalls, 0);
+
+  // Successful install stores all APP_SHELL assets + external MapLibre assets and calls skipWaiting().
+  const okInstall = createSwHarness();
+  okInstall.setFetch(async (url) => new Response(`body:${url}`, { status: 200 }));
+  await okInstall.install();
+  assert.equal(okInstall.stats.skipWaitingCalls, 1);
+  const okShellCache = okInstall.store.get('tcnm-shell-v7');
+  assert.equal(okShellCache.has('./index.html'), true);
+  assert.equal(okShellCache.has('./main.js'), true);
+  assert.equal(okShellCache.has(mlUrl), true);
+  assert.equal(okShellCache.size, 11);
 });

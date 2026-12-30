@@ -22,13 +22,13 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## Usage
 
 1. Load the site in your browser.
-2. Search for a city or address, tap **Current location**, or zoom in (`>= 11`) to trigger live bin fetching.
+2. Search for a city or address, tap **Current location**, or zoom in (`>= 12`) to trigger live bin fetching.
 3. Toggle the category chips (with visible viewport counts) or open **Nearest bins** to jump to the closest matching bins with Google Maps walking directions links.
-4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and map tiles.
+4. Open **Settings** (gear icon) to switch distance units (`mi / ft` or `km / m`) or clear cached bin data and search results.
 
 ### Keyboard Shortcuts (Desktop)
 
-- `/`: Focus the search field.
+- `/` or `Ctrl+K` / `Cmd+K`: Focus the search field (and reveal the header overlay in fullscreen).
 - `Alt+L`: Center on your current location.
 - `Esc`: Close autocomplete, settings, popup, nearest bins drawer, or suggestions.
 
@@ -37,19 +37,19 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 ## How It Works
 
 - **Map engine**: MapLibre GL JS (`5.24.1`) rendering OpenStreetMap raster tiles (no API keys required).
-- **Dynamic data fetch**: At zoom level `>= 11`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`, `lz4.overpass-api.de`) for visible `0.2°` grid cells (max 9 cells per batch, serialized one at a time with client-side timeouts, per-mirror cooldowns and automatic failover on rate limits, server errors, timeouts, or network failures, and cancellation on new searches or far pans).
+- **Dynamic data fetch**: At zoom level `>= 12`, the app queries public Overpass API mirrors (`overpass-api.de`, `overpass.private.coffee`) for visible `0.04°` grid cells (max 4 cells per batch, viewport center first, compact merged query with `[timeout:12]` and adaptive `0.02°` sub-box fallback on timeout/504, per-mirror cooldowns capped at `30s`–`60s`, sticky last-healthy mirror per tab, and a persistent Retry action when 0 bins are visible).
 - **Categories**: Waste baskets, recycling containers, waste-disposal bins, and pet bag dispensers. Legend colors match map markers, and filter chips display counts for the current viewport.
 - **Nearest bins**: Collapsible drawer sorted by distance from your location (when nearby) or the map center, synced with the active category filter and distance unit, with Google Maps walking directions links (`https://www.google.com/maps/dir/?api=1&destination=<lat>,<lon>&travelmode=walking`).
 - **Search**: Instant local presets (with aliases and Damerau-Levenshtein typo tolerance) plus debounced keyless address geocoding via Photon (`photon.komoot.io`) biased toward the map view or U.S. centroid when zoomed out. Relevant close or ambiguous matches show clickable **Did you mean** suggestions; unrelated queries never jump to arbitrary cities.
 - **Sample municipal file**: `data/boston_bigbelly.sample.geojson` remains in the repo as an un-loaded format example and is not fetched by default.
-- **Offline support**: The service worker uses network-first caching for app code/markup, cache-first for icons and pinned MapLibre assets, respects HTTP cache headers for tiles (capped runtime cache), and displays an offline banner when disconnected. Geocoder searches are never cached in Cache Storage.
+- **Offline support**: The service worker caches only the static app shell (`tcnm-shell-v7`: network-first for app code/markup, cache-first for icons and pinned MapLibre assets) and displays an offline banner when disconnected. OpenStreetMap tiles, Photon geocoding, and Overpass API requests bypass the service worker completely so the browser manages HTTP caching, connection pooling, and aborts natively.
 
 ---
 
 ## Configuration (`main.js`)
 
-- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.2°`).
-- `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `11`).
+- `FETCH_GRID_SIZE_DEG`: Overpass query grid size (default `0.04°`).
+- `MIN_FETCH_ZOOM`: Minimum zoom required for automatic Overpass viewport fetches (default `12`).
 - `LOCAL_PLACES`: Autocomplete presets (city name, tokens, coordinates, zoom).
 - `CATEGORY_META`: Marker colors and labels (mirrored in `styles.css`).
 - `CACHE_MAX_AGE_MS`: Per-cell `localStorage` cache lifetime (default 7 days).
@@ -62,7 +62,7 @@ Runs `python3 -m http.server 5173` with no npm dependencies required.
 - Geolocation runs only when the user clicks **Current location** (or presses `Alt+L`).
 - Centering the map via search or geolocation requests map tiles from OpenStreetMap and bin data from Overpass for the visible region.
 - Address searches sent after typing (`>= 3` characters) or submitting go directly to Photon (`photon.komoot.io`).
-- Cached bin data and preferences live in `localStorage` (with per-cell expiration), and app/tile caches live in Cache Storage. Use **Settings → Clear cached data** (or clear browser site data) to remove cached bins and tiles.
+- Cached bin data and preferences live in `localStorage` (with per-cell expiration), and the static app shell lives in Cache Storage. Use **Settings → Clear cached data** to remove saved bins and cached search results, or clear browser site data to also remove HTTP-cached map tiles.
 - A Content Security Policy meta tag restricts external script, style, image, font, and connection origins while keeping standard `Referrer-Policy: strict-origin-when-cross-origin` for OpenStreetMap tile compliance.
 
 ---
