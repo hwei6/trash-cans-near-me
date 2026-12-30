@@ -261,6 +261,48 @@ export function filterLiveFeaturesForCache(features) {
   return (Array.isArray(features) ? features : []).filter((f) => !isSnapshotFeature(f));
 }
 
+export function hasSnapshotOverlap(existingFeatures, incomingFeatures, cellBBox = null, loadedRegions = []) {
+  if (cellBBox && Array.isArray(loadedRegions) && loadedRegions.length) {
+    if (findIntersectingSnapshotRegions(loadedRegions, cellBBox).length > 0) {
+      return true;
+    }
+  }
+  if (!Array.isArray(existingFeatures) || !existingFeatures.length || !Array.isArray(incomingFeatures) || !incomingFeatures.length) {
+    return false;
+  }
+  const snapshotKeys = new Set();
+  for (const f of existingFeatures) {
+    if (isSnapshotFeature(f)) {
+      const key = featureKey(f);
+      if (key) snapshotKeys.add(key);
+    }
+  }
+  if (!snapshotKeys.size) return false;
+  for (const f of incomingFeatures) {
+    const key = featureKey(f);
+    if (key && snapshotKeys.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function filterPersistedCompletedCells(completedCells, sessionOnlyCells) {
+  const entries = completedCells instanceof Map
+    ? completedCells.entries()
+    : Object.entries(completedCells || {});
+  const excluded = sessionOnlyCells instanceof Set
+    ? sessionOnlyCells
+    : new Set(sessionOnlyCells || []);
+  const out = {};
+  for (const [id, ts] of entries) {
+    if (!excluded.has(id)) {
+      out[id] = ts;
+    }
+  }
+  return out;
+}
+
 const SNAPSHOT_ID_RE = /^[a-z0-9-]+$/;
 const SNAPSHOT_FILE_NAME_RE = /^[a-z0-9-]+\.json$/;
 
@@ -2065,6 +2107,7 @@ function initApp() {
 
   const queueState = createQueueState();
   const COMPLETED_CELLS = queueState.completedCells;
+  const SESSION_ONLY_COMPLETED_CELLS = new Set();
   const overpassMirrorState = createOverpassMirrorState(
     OVERPASS_ENDPOINTS,
     loadStickyMirrorIndex(getSafeSessionStorage(), OVERPASS_ENDPOINTS.length)
@@ -2419,6 +2462,9 @@ function initApp() {
     if (trimmed.cells.size !== COMPLETED_CELLS.size) {
       COMPLETED_CELLS.clear();
       trimmed.cells.forEach((ts, id) => COMPLETED_CELLS.set(id, ts));
+      for (const id of [...SESSION_ONLY_COMPLETED_CELLS]) {
+        if (!COMPLETED_CELLS.has(id)) SESSION_ONLY_COMPLETED_CELLS.delete(id);
+      }
     }
     if (trimmed.features.length !== liveFeatures.length) {
       const keptLive = new Set(trimmed.features);
@@ -2428,7 +2474,7 @@ function initApp() {
   }
 
   function writeCachePayload(liveFeatures = filterLiveFeaturesForCache(ALL_FEATURES)) {
-    const cellsObj = Object.fromEntries(COMPLETED_CELLS.entries());
+    const cellsObj = filterPersistedCompletedCells(COMPLETED_CELLS, SESSION_ONLY_COMPLETED_CELLS);
     localStorage.setItem(LS_FEATURES_KEY, JSON.stringify(liveFeatures));
     localStorage.setItem(LS_CELLS_KEY, JSON.stringify(cellsObj));
   }
@@ -2450,7 +2496,10 @@ function initApp() {
           const sortedCells = [...COMPLETED_CELLS.entries()].sort((a, b) => a[1] - b[1]);
           const dropCount = Math.max(1, Math.ceil(sortedCells.length / 2));
           const dropIds = new Set(sortedCells.slice(0, dropCount).map(([id]) => id));
-          dropIds.forEach((id) => COMPLETED_CELLS.delete(id));
+          dropIds.forEach((id) => {
+            COMPLETED_CELLS.delete(id);
+            SESSION_ONLY_COMPLETED_CELLS.delete(id);
+          });
           liveFeatures = liveFeatures.filter((f) => !dropIds.has(f.properties?.__cell));
           ALL_FEATURES = ALL_FEATURES.filter((f) => isSnapshotFeature(f) || !dropIds.has(f.properties?.__cell));
           writeCachePayload(liveFeatures);
@@ -2627,6 +2676,7 @@ function initApp() {
       localStorage.removeItem(LS_FEATURES_KEY);
       localStorage.removeItem(LS_CELLS_KEY);
       COMPLETED_CELLS.clear();
+      SESSION_ONLY_COMPLETED_CELLS.clear();
       ALL_FEATURES = ALL_FEATURES.filter(isSnapshotFeature);
       return false;
     }
@@ -2657,6 +2707,7 @@ function initApp() {
     // Clear live localStorage bins while keeping loaded snapshot coverage intact.
     ALL_FEATURES = ALL_FEATURES.filter(isSnapshotFeature);
     COMPLETED_CELLS.clear();
+    SESSION_ONLY_COMPLETED_CELLS.clear();
     queueState.completedSubBoxes.clear();
     failedSnapshots.clear();
     GEOCODE_CACHE.clear();
@@ -2763,6 +2814,7 @@ function initApp() {
     if (invalidatedCells && invalidatedCells.size) {
       for (const cellId of invalidatedCells) {
         if (COMPLETED_CELLS.delete(cellId)) removedCells += 1;
+        SESSION_ONLY_COMPLETED_CELLS.delete(cellId);
       }
     }
     overpassFailureState = null;
@@ -2924,6 +2976,7 @@ function initApp() {
     // Clear completion only when every cell in view is already complete so cached bins stay intact.
     if (!uncoveredCells.length) {
       COMPLETED_CELLS.delete(targetCells[0].id);
+      SESSION_ONLY_COMPLETED_CELLS.delete(targetCells[0].id);
     }
     queueState.completedSubBoxes.delete(targetCells[0].id);
     enqueueCells(targetCells, { prioritize: true, force: true });
@@ -2987,9 +3040,16 @@ function initApp() {
       BACKOFF_UNTIL_MS = 0;
       lastOverpassFailureKind = null;
       overpassFailureState = null;
+      const loadedRegions = snapshotRegions.filter((r) => loadedSnapshots.has(r.id));
+      const overlapsSnapshot = hasSnapshotOverlap(ALL_FEATURES, features, cell.bbox, loadedRegions);
       addedInCell = integrateFeatures(features, 'Overpass', cell.id, { deferSave: true });
       queueState.batchAdded += addedInCell;
       COMPLETED_CELLS.set(cell.id, Date.now());
+      if (overlapsSnapshot) {
+        SESSION_ONLY_COMPLETED_CELLS.add(cell.id);
+      } else {
+        SESSION_ONLY_COMPLETED_CELLS.delete(cell.id);
+      }
       if (cell.isSubBox && cell.parentId) {
         recordCompletedSubBox(queueState, cell.parentId, cell.bbox);
       } else {

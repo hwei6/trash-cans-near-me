@@ -11,6 +11,8 @@ import {
   compactFeature,
   isSnapshotFeature,
   filterLiveFeaturesForCache,
+  hasSnapshotOverlap,
+  filterPersistedCompletedCells,
   parseSnapshotManifest,
   expandSnapshotItem,
   expandSnapshotPayload,
@@ -1978,4 +1980,43 @@ test('mergeSnapshotFeatures upgrades 100%-overlapping live features to snapshot 
   assert.equal(repeat.added, 0);
   assert.equal(repeat.upgraded, 0);
   assert.equal(repeat.invalidatedCells.size, 0);
+});
+
+test('hasSnapshotOverlap and filterPersistedCompletedCells keep snapshot-overlapping edge cells session-only', () => {
+  const bostonRegion = { id: 'boston', bbox: [-71.27, 42.21, -70.95, 42.44] };
+  const snapBin = expandSnapshotPayload({
+    version: 1,
+    items: [[2001, -70.955, 42.34, 'trash', { amenity: 'waste_basket', name: 'Harbor Edge Bin' }]]
+  }, 'boston')[0];
+  const liveOutsideBin = {
+    type: 'Feature',
+    properties: { '@id': 'node/2002', __class: 'trash', __cell: '-1774:1058', amenity: 'waste_basket' },
+    geometry: { type: 'Point', coordinates: [-70.93, 42.34] }
+  };
+  const liveSameIdAsSnap = {
+    type: 'Feature',
+    properties: { '@id': 'node/2001', __class: 'trash', amenity: 'waste_basket' },
+    geometry: { type: 'Point', coordinates: [-70.955, 42.34] }
+  };
+  const edgeBBox = [-70.96, 42.32, -70.92, 42.36];
+  const farBBox = [-72.04, 42.32, -72.00, 42.36];
+
+  // Full overlap (added === 0): matches snapshot feature ID even without loaded region bbox.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveSameIdAsSnap], farBBox, []), true);
+  // Partial overlap (added > 0): incoming contains both snapshot ID and a new outside live ID.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveSameIdAsSnap, liveOutsideBin], edgeBBox, [bostonRegion]), true);
+  // BBox overlap alone (e.g., empty edge response intersecting a loaded snapshot region).
+  assert.equal(hasSnapshotOverlap([], [], edgeBBox, [bostonRegion]), true);
+  // Completely outside live cell with no matching snapshot IDs stays persistable.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveOutsideBin], farBBox, [bostonRegion]), false);
+
+  // filterPersistedCompletedCells omits session-only edge cells while preserving unrelated live cells.
+  const completed = new Map([
+    ['-1774:1058', 1000],
+    ['-1800:1060', 2000]
+  ]);
+  const sessionOnly = new Set(['-1774:1058']);
+  assert.deepEqual(filterPersistedCompletedCells(completed, sessionOnly), { '-1800:1060': 2000 });
+  // In-memory COMPLETED_CELLS stays unchanged so the active session does not refetch the edge cell.
+  assert.equal(completed.has('-1774:1058'), true);
 });
