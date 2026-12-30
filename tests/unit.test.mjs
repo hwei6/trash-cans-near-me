@@ -1916,21 +1916,35 @@ test('mergeSnapshotFeatures upgrades 100%-overlapping live features to snapshot 
       type: 'Feature',
       properties: { '@id': 'node/1002', __class: 'recycling', __cell: '-1777:1059', amenity: 'recycling' },
       geometry: { type: 'Point', coordinates: [-71.062, 42.3555] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/1003', __class: 'trash', __cell: '', amenity: 'waste_basket' },
+      geometry: { type: 'Point', coordinates: [-71.065, 42.356] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/9001', __class: 'trash', __cell: '-1800:1060', amenity: 'waste_basket' },
+      geometry: { type: 'Point', coordinates: [-72.0, 42.4] }
     }
   ];
   const incomingSnap = expandSnapshotPayload({
     version: 1,
     items: [
       [1001, -71.057, 42.3601, 'trash', { amenity: 'waste_basket', name: 'City Hall Bin' }],
-      [1002, -71.062, 42.3555, 'recycling', { amenity: 'recycling', 'recycling:cans': 'yes' }]
+      [1002, -71.062, 42.3555, 'recycling', { amenity: 'recycling', 'recycling:cans': 'yes' }],
+      [1003, -71.065, 42.356, 'trash', { amenity: 'waste_basket' }],
+      [1004, -71.068, 42.357, 'trash', { amenity: 'waste_basket' }]
     ]
   }, 'boston');
 
   const res = mergeSnapshotFeatures(existingLive, incomingSnap);
-  assert.equal(res.added, 0);
-  assert.equal(res.upgraded, 2);
-  assert.equal(res.merged.length, 2);
-  for (const f of res.merged) {
+  assert.equal(res.added, 1);
+  assert.equal(res.upgraded, 3);
+  assert.deepEqual([...res.invalidatedCells], ['-1777:1059']);
+  assert.equal(res.merged.length, 5);
+  for (const id of ['node/1001', 'node/1002', 'node/1003', 'node/1004']) {
+    const f = res.merged.find((item) => item.properties['@id'] === id);
     assert.equal(isSnapshotFeature(f), true);
     assert.equal(f.properties.__snapshot, 'boston');
     assert.equal(f.properties.__cell, undefined);
@@ -1939,12 +1953,29 @@ test('mergeSnapshotFeatures upgrades 100%-overlapping live features to snapshot 
   assert.equal(f1.properties.name, 'City Hall Bin');
   assert.equal(f1.properties.operator, 'City DPW');
 
-  // Upgraded features survive clearCachedData() retention filter and stay excluded from localStorage.
-  assert.equal(res.merged.filter(isSnapshotFeature).length, 2);
-  assert.equal(filterLiveFeaturesForCache(res.merged).length, 0);
+  // Unrelated live feature stays live; deleting invalidatedCells leaves zero orphaned markers.
+  const completedCells = new Map([
+    ['-1777:1059', 1000],
+    ['-1800:1060', 2000]
+  ]);
+  for (const cellId of res.invalidatedCells) completedCells.delete(cellId);
+  assert.deepEqual([...completedCells.keys()], ['-1800:1060']);
+  const liveOnly = filterLiveFeaturesForCache(res.merged);
+  assert.deepEqual(liveOnly.map((f) => f.properties['@id']), ['node/9001']);
+  assert.equal(liveOnly.every((f) => completedCells.has(f.properties.__cell)), true);
 
-  // Re-merging identical snapshot features reports added === 0 and upgraded === 0.
+  // Upgraded features survive clearCachedData() retention filter.
+  assert.equal(res.merged.filter(isSnapshotFeature).length, 4);
+
+  // Brand-new snapshot features produce empty invalidatedCells.
+  const brandNew = mergeSnapshotFeatures([], incomingSnap.slice(0, 1));
+  assert.equal(brandNew.added, 1);
+  assert.equal(brandNew.upgraded, 0);
+  assert.equal(brandNew.invalidatedCells.size, 0);
+
+  // Re-merging identical snapshot features reports added === 0, upgraded === 0, and empty invalidatedCells.
   const repeat = mergeSnapshotFeatures(res.merged, incomingSnap);
   assert.equal(repeat.added, 0);
   assert.equal(repeat.upgraded, 0);
+  assert.equal(repeat.invalidatedCells.size, 0);
 });

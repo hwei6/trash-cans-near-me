@@ -410,6 +410,7 @@ export function mergeSnapshotFeatures(existing, incoming) {
   }
   let added = 0;
   let upgraded = 0;
+  const invalidatedCells = new Set();
   for (const f of incoming || []) {
     const key = featureKey(f);
     if (!key) continue;
@@ -429,6 +430,9 @@ export function mergeSnapshotFeatures(existing, incoming) {
       ...(nextSnapshot ? { __source: 'snapshot', __snapshot: nextProps.__snapshot } : {})
     });
     if (nextSnapshot && (!wasSnapshot || prevProps.__snapshot !== nextProps.__snapshot)) {
+      if (!wasSnapshot && prevProps.__cell !== undefined && prevProps.__cell !== null && String(prevProps.__cell).trim() !== '') {
+        invalidatedCells.add(String(prevProps.__cell));
+      }
       delete mergedProps.__cell;
       upgraded += 1;
     }
@@ -437,7 +441,7 @@ export function mergeSnapshotFeatures(existing, incoming) {
       properties: mergedProps
     });
   }
-  return { merged: [...mergedMap.values()], added, upgraded };
+  return { merged: [...mergedMap.values()], added, upgraded, invalidatedCells };
 }
 
 export function escapeHtml(value) {
@@ -2750,15 +2754,21 @@ function initApp() {
         }))
       : newFeatures;
     const normalized = ensureClassified(tagged);
-    const { merged, added, upgraded } = upgradeSnapshots
+    const { merged, added, upgraded, invalidatedCells } = upgradeSnapshots
       ? mergeSnapshotFeatures(ALL_FEATURES, normalized)
-      : { ...mergeDedup(ALL_FEATURES, normalized), upgraded: 0 };
-    if (!added && !upgraded) return 0;
+      : { ...mergeDedup(ALL_FEATURES, normalized), upgraded: 0, invalidatedCells: null };
+    if (!added && !upgraded && !(invalidatedCells && invalidatedCells.size)) return 0;
     ALL_FEATURES = merged;
+    let removedCells = 0;
+    if (invalidatedCells && invalidatedCells.size) {
+      for (const cellId of invalidatedCells) {
+        if (COMPLETED_CELLS.delete(cellId)) removedCells += 1;
+      }
+    }
     overpassFailureState = null;
     if (added > 0) queueState.lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
-    if (!deferSave) saveCache();
+    if (!deferSave || removedCells > 0) saveCache();
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
     if (added > 0) {
