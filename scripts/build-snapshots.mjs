@@ -152,6 +152,35 @@ export function normalizeSnapshotItems(elements) {
   return [...byId.values()].sort(compareItemIds);
 }
 
+const OVERPASS_RUNTIME_ERROR_RE = /\b(runtime error|timed out|timeout|out of memory|quota|rate limit|too many requests|memory limit|abort(?:ed)?)\b/i;
+const OVERPASS_SUBDIVIDE_REMARK_RE = /\b(timed out|timeout|out of memory|memory limit)\b/i;
+const OVERPASS_RATE_LIMIT_REMARK_RE = /\b(quota|rate limit|too many requests)\b/i;
+
+export function validateOverpassPayload(data, endpoint = '') {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.elements)) {
+    const err = new Error(`Overpass invalid payload (${endpoint || 'unknown'})`);
+    err.isInvalidPayload = true;
+    err.endpoint = endpoint;
+    throw err;
+  }
+  const remark = typeof data.remark === 'string' ? data.remark.trim() : '';
+  if (remark && OVERPASS_RUNTIME_ERROR_RE.test(remark)) {
+    const err = new Error(`Overpass runtime error: ${remark}`);
+    err.isInvalidPayload = true;
+    err.isRuntimeRemark = true;
+    err.remark = remark;
+    err.endpoint = endpoint;
+    if (OVERPASS_SUBDIVIDE_REMARK_RE.test(remark)) {
+      err.timedOut = true;
+      err.status = 504;
+    } else if (OVERPASS_RATE_LIMIT_REMARK_RE.test(remark)) {
+      err.status = 429;
+    }
+    throw err;
+  }
+  return data.elements;
+}
+
 export async function fetchOverpassTile(
   bbox,
   {
@@ -227,8 +256,9 @@ export async function fetchOverpassTile(
           timeoutErr.timedOut = true;
           throw timeoutErr;
         }
+        const elements = validateOverpassPayload(data, endpoint);
         recordOverpassSuccess(mirrorState, endpoint);
-        return Array.isArray(data?.elements) ? data.elements : [];
+        return elements;
       } catch (err) {
         if (timedOut && err && typeof err === 'object') {
           err.timedOut = true;

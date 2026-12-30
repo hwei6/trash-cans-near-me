@@ -402,6 +402,44 @@ export function mergeDedup(existing, incoming) {
   return { merged: [...mergedMap.values()], added };
 }
 
+export function mergeSnapshotFeatures(existing, incoming) {
+  const mergedMap = new Map();
+  for (const f of existing || []) {
+    const key = featureKey(f);
+    if (key) mergedMap.set(key, f);
+  }
+  let added = 0;
+  let upgraded = 0;
+  for (const f of incoming || []) {
+    const key = featureKey(f);
+    if (!key) continue;
+    const prev = mergedMap.get(key);
+    if (!prev) {
+      added += 1;
+      mergedMap.set(key, f);
+      continue;
+    }
+    const prevProps = prev.properties || {};
+    const nextProps = f.properties || {};
+    const wasSnapshot = prevProps.__source === 'snapshot';
+    const nextSnapshot = nextProps.__source === 'snapshot';
+    const mergedProps = compactProperties({
+      ...prevProps,
+      ...nextProps,
+      ...(nextSnapshot ? { __source: 'snapshot', __snapshot: nextProps.__snapshot } : {})
+    });
+    if (nextSnapshot && (!wasSnapshot || prevProps.__snapshot !== nextProps.__snapshot)) {
+      delete mergedProps.__cell;
+      upgraded += 1;
+    }
+    mergedMap.set(key, {
+      ...f,
+      properties: mergedProps
+    });
+  }
+  return { merged: [...mergedMap.values()], added, upgraded };
+}
+
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
   return String(value)
@@ -2466,10 +2504,13 @@ function initApp() {
         if (!features) {
           throw new Error(`Invalid snapshot payload: ${region.id}`);
         }
-        loadingSnapshots.delete(region.id);
-        loadedSnapshots.add(region.id);
         if (features.length) {
-          const added = integrateFeatures(features, `${region.name} snapshot`, null, { deferSave: true });
+          const added = integrateFeatures(features, `${region.name} snapshot`, null, {
+            deferSave: true,
+            upgradeSnapshots: true
+          });
+          loadingSnapshots.delete(region.id);
+          loadedSnapshots.add(region.id);
           if (!added && hasVisibleBinsInViewport()) {
             overpassFailureState = null;
           }
@@ -2480,6 +2521,9 @@ function initApp() {
               announceNearestBinIfClose();
             }
           }
+        } else {
+          loadingSnapshots.delete(region.id);
+          loadedSnapshots.add(region.id);
         }
       } catch {
         loadingSnapshots.delete(region.id);
@@ -2697,7 +2741,7 @@ function initApp() {
     return buildCellsForBounds(bounds, centerLngLat, { maxCells, shouldSkipCell });
   }
 
-  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false } = {}) {
+  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false, upgradeSnapshots = false } = {}) {
     if (!Array.isArray(newFeatures) || !newFeatures.length) return 0;
     const tagged = sourceCellId
       ? newFeatures.map((f) => ({
@@ -2706,16 +2750,20 @@ function initApp() {
         }))
       : newFeatures;
     const normalized = ensureClassified(tagged);
-    const { merged, added } = mergeDedup(ALL_FEATURES, normalized);
-    if (!added) return 0;
+    const { merged, added, upgraded } = upgradeSnapshots
+      ? mergeSnapshotFeatures(ALL_FEATURES, normalized)
+      : { ...mergeDedup(ALL_FEATURES, normalized), upgraded: 0 };
+    if (!added && !upgraded) return 0;
     ALL_FEATURES = merged;
     overpassFailureState = null;
-    queueState.lastAddedTs = Date.now();
+    if (added > 0) queueState.lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
     if (!deferSave) saveCache();
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
-    setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
+    if (added > 0) {
+      setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
+    }
     return added;
   }
 
