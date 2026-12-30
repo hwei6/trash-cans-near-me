@@ -50,6 +50,7 @@ import {
   createFollowupBatchScheduler,
   recordCompletedSubBox,
   cancelQueuedCells,
+  cancelCoveredCellsInQueue,
   enqueueCellEntries,
   beginActiveCell,
   settleActiveCell,
@@ -2082,4 +2083,55 @@ test('mergeDedup preserves snapshot ownership when a live batch partially overla
   assert.equal(isSnapshotFeature(bareRes.merged[0]), true);
   assert.equal(bareRes.merged[0].properties.__snapshot, undefined);
   assert.equal(bareRes.merged[0].properties.__cell, undefined);
+});
+
+test('cancelCoveredCellsInQueue aborts covered active cell and signals resume for remaining uncovered cells', () => {
+  const bostonRegion = { id: 'boston', bbox: [-71.27, 42.21, -70.95, 42.44] };
+  const coveredActive = { id: '-1775:1058', bbox: [-71.00, 42.32, -70.96, 42.36] };
+  const coveredQueued = { id: '-1776:1058', bbox: [-71.04, 42.32, -71.00, 42.36] };
+  const uncoveredOutside = { id: '-1773:1058', bbox: [-70.92, 42.32, -70.88, 42.36] };
+
+  const state = createQueueState();
+  assert.equal(enqueueCellEntries(state, [coveredActive, uncoveredOutside, coveredQueued]), 3);
+  const first = state.queue.shift();
+  const c1 = new AbortController();
+  const tok1 = beginActiveCell(state, first, c1);
+
+  const res = cancelCoveredCellsInQueue(state, [bostonRegion]);
+  assert.deepEqual(res, { cancelledQueued: 1, abortedActive: true, shouldResume: true });
+  assert.equal(c1.signal.aborted, true);
+  assert.equal(tok1.aborted, true);
+  assert.equal(state.activeToken, null);
+  assert.equal(state.requestedCells.has(coveredActive.id), false);
+  assert.equal(state.requestedCells.has(coveredQueued.id), false);
+  assert.equal(state.requestedCells.has(uncoveredOutside.id), true);
+  assert.deepEqual(state.queue.map((c) => c.id), [uncoveredOutside.id]);
+
+  // Simulate immediate queue restart on uncoveredOutside; late settle of aborted tok1 must not interfere.
+  const c2 = new AbortController();
+  const tok2 = beginActiveCell(state, state.queue.shift(), c2);
+  assert.equal(settleActiveCell(state, tok1), false);
+  assert.equal(state.activeToken, tok2);
+  assert.equal(state.requestedCells.has(uncoveredOutside.id), true);
+  assert.equal(c2.signal.aborted, false);
+  assert.equal(settleActiveCell(state, tok2), true);
+  assert.equal(state.activeToken, null);
+
+  // Forced cells are preserved; cancelling when only covered cells exist yields shouldResume: false.
+  const forcedState = createQueueState();
+  enqueueCellEntries(forcedState, [coveredActive], { force: true });
+  const forcedTok = beginActiveCell(forcedState, forcedState.queue.shift(), new AbortController());
+  const forcedRes = cancelCoveredCellsInQueue(forcedState, [bostonRegion]);
+  assert.deepEqual(forcedRes, { cancelledQueued: 0, abortedActive: false, shouldResume: false });
+  assert.equal(forcedState.activeToken, forcedTok);
+
+  const allCoveredState = createQueueState();
+  enqueueCellEntries(allCoveredState, [coveredActive, coveredQueued], { force: false });
+  const c3 = new AbortController();
+  beginActiveCell(allCoveredState, allCoveredState.queue.shift(), c3);
+  const allRes = cancelCoveredCellsInQueue(allCoveredState, [bostonRegion]);
+  assert.deepEqual(allRes, { cancelledQueued: 1, abortedActive: true, shouldResume: false });
+  assert.equal(c3.signal.aborted, true);
+  assert.equal(allCoveredState.activeToken, null);
+  assert.equal(allCoveredState.queue.length, 0);
 });

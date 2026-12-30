@@ -1346,6 +1346,41 @@ export function cancelQueuedCells(
   return { keptActive, abortedActive };
 }
 
+export function cancelCoveredCellsInQueue(state, coveringRegions) {
+  let cancelledQueued = 0;
+  let abortedActive = false;
+  if (!state || !Array.isArray(coveringRegions) || !coveringRegions.length) {
+    return { cancelledQueued, abortedActive, shouldResume: false };
+  }
+  for (let i = state.queue.length - 1; i >= 0; i--) {
+    const entry = state.queue[i];
+    if (!entry.force && isBBoxCoveredByRegions(entry.bbox, coveringRegions)) {
+      state.requestedCells.delete(entry.id);
+      state.queue.splice(i, 1);
+      cancelledQueued += 1;
+    }
+  }
+  const active = state.activeToken;
+  if (active && !active.aborted && !active.force && isBBoxCoveredByRegions(active.bbox, coveringRegions)) {
+    active.aborted = true;
+    state.requestedCells.delete(active.id);
+    state.activeToken = null;
+    abortedActive = true;
+    if (active.controller && typeof active.controller.abort === 'function') {
+      try {
+        active.controller.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+  }
+  return {
+    cancelledQueued,
+    abortedActive,
+    shouldResume: Boolean(state.queue.length > 0 && !state.activeToken)
+  };
+}
+
 export function enqueueCellEntries(
   state,
   cells,
@@ -2545,22 +2580,12 @@ function initApp() {
   function cancelSnapshotCoveredQueuedCells() {
     const covering = getCoveringSnapshotRegions();
     if (!covering.length) return;
-    for (let i = queueState.queue.length - 1; i >= 0; i--) {
-      const entry = queueState.queue[i];
-      if (!entry.force && isBBoxCoveredByRegions(entry.bbox, covering)) {
-        queueState.requestedCells.delete(entry.id);
-        queueState.queue.splice(i, 1);
-      }
-    }
-    const active = queueState.activeToken;
-    if (active && !active.aborted && !active.force && isBBoxCoveredByRegions(active.bbox, covering)) {
-      active.aborted = true;
-      queueState.requestedCells.delete(active.id);
-      queueState.activeToken = null;
-      try {
-        active.controller?.abort?.();
-      } catch {
-        // Ignore abort errors.
+    const { cancelledQueued, abortedActive, shouldResume } = cancelCoveredCellsInQueue(queueState, covering);
+    if (shouldResume) {
+      processFetchQueue();
+    } else if ((cancelledQueued > 0 || abortedActive) && !queueState.activeToken && !queueState.queue.length) {
+      if (STATUS.textContent === 'Loading bins...') {
+        setStatus('', { clearAfterMs: 0, force: true });
       }
     }
   }
@@ -2860,7 +2885,9 @@ function initApp() {
 
   function enqueueCells(cells, options = {}) {
     const queued = enqueueCellEntries(queueState, cells, options);
-    if (queued) processFetchQueue();
+    if (queued || (queueState.queue.length > 0 && !queueState.activeToken)) {
+      processFetchQueue();
+    }
     return queued;
   }
 
