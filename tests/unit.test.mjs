@@ -32,6 +32,8 @@ import {
   bboxesIntersect,
   extractTrailingStateCode,
   createQueueState,
+  buildCellsForBounds,
+  recordCompletedSubBox,
   cancelQueuedCells,
   enqueueCellEntries,
   beginActiveCell,
@@ -49,6 +51,7 @@ import {
   formatOverpassBackoffMessage,
   buildOverpassQuery,
   buildCenterSubBox,
+  buildSubBoxCellId,
   computeAdaptiveRetryCell,
   recordOverpassFailure,
   recordOverpassSuccess,
@@ -622,8 +625,49 @@ test('compact merged Overpass QL covers all 4 bin categories and adaptive sub-bo
 
   const retrySub = computeAdaptiveRetryCell(cell, { allMirrorsUnavailable: true, lastStatus: 504 }, [-71.055, 42.361]);
   assert.equal(retrySub.isSubBox, true);
+  assert.equal(retrySub.parentId, cell.id);
+  assert.equal(retrySub.id, buildSubBoxCellId(cell.id, retrySub.bbox));
+  assert.notEqual(retrySub.id, cell.id);
+  assert.ok(retrySub.id.startsWith(`${cell.id}:sub:`));
   assert.equal(retrySub.retries, 1);
   assert.ok(Math.abs((retrySub.bbox[2] - retrySub.bbox[0]) - 0.02) < 1e-6);
+
+  // Distinct sub-box ID never collides with parent cell ID in queue state and does not mark parent complete.
+  const qState = createQueueState();
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 1);
+  const parentToken = beginActiveCell(qState, qState.queue.shift(), new AbortController());
+  settleActiveCell(qState, parentToken);
+  assert.equal(enqueueCellEntries(qState, [retrySub], { prioritize: true, force: true }), 1);
+  assert.equal(qState.requestedCells.has(retrySub.id), true);
+  assert.equal(qState.requestedCells.has(cell.id), false);
+  // Auto-enqueue (e.g. moveend) skips parent cell while its sub-box retry is queued.
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 0);
+
+  const subToken = beginActiveCell(qState, qState.queue.shift(), new AbortController());
+  // Auto-enqueue also skips parent cell while its sub-box retry is active.
+  assert.equal(enqueueCellEntries(qState, [cell], { prioritize: true }), 0);
+  // Repeat search targeting parent ID keeps the active sub-box running without double-fetching.
+  assert.equal(cancelQueuedCells(qState, { includeForced: true, abortActive: true, keepCellIds: new Set([cell.id]) }).keptActive, true);
+  settleActiveCell(qState, subToken);
+  assert.equal(qState.requestedCells.has(retrySub.id), false);
+  const t0 = 1000000;
+  qState.completedCells.set(retrySub.id, t0);
+  recordCompletedSubBox(qState, cell.id, retrySub.bbox, t0);
+  assert.equal(qState.completedCells.has(cell.id), false);
+
+  // Auto-re-enqueue while centered inside the recent sub-box skips the parent cell (avoids immediate refetch loop).
+  const insideCenter = [(retrySub.bbox[0] + retrySub.bbox[2]) / 2, (retrySub.bbox[1] + retrySub.bbox[3]) / 2];
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: insideCenter, now: t0 + 1000 }), 0);
+
+  // Panning to the unqueried portion of the parent 0.04° cell, waiting past hold, or forcing allows refetch.
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: [-71.075, 42.375], now: t0 + 1000 }), 1);
+  qState.queue.length = 0;
+  qState.requestedCells.clear();
+  assert.equal(enqueueCellEntries(qState, [cell], { viewCenter: insideCenter, now: t0 + 61000 }), 1);
+  qState.queue.length = 0;
+  qState.requestedCells.clear();
+  recordCompletedSubBox(qState, cell.id, retrySub.bbox, t0);
+  assert.equal(enqueueCellEntries(qState, [cell], { force: true, viewCenter: insideCenter, now: t0 + 1000 }), 1);
 
   // Already-shrunk sub-box does not loop or shrink again.
   assert.equal(computeAdaptiveRetryCell(retrySub, { allMirrorsUnavailable: true, lastStatus: 504 }), null);
@@ -633,6 +677,21 @@ test('compact merged Overpass QL covers all 4 bin categories and adaptive sub-bo
   assert.equal(retrySame.isSubBox, undefined);
   assert.equal(retrySame.retries, 1);
   assert.deepEqual(retrySame.bbox, cell.bbox);
+});
+
+test('buildCellsForBounds stays bounded on world-scale boxes and handles edge inputs', () => {
+  const worldCells = buildCellsForBounds([-180, -85, 180, 85], [-71.057, 42.3601]);
+  assert.equal(worldCells.length, 4);
+  // Closest cell must be centered around Boston (-71.057, 42.3601).
+  const [cw, cs, ce, cn] = worldCells[0].bbox;
+  assert.ok(-71.057 >= cw && -71.057 <= ce, worldCells[0]);
+  assert.ok(42.3601 >= cs && 42.3601 <= cn, worldCells[0]);
+
+  const continental = buildCellsForBounds({ west: -130, south: 20, east: -60, north: 55 });
+  assert.equal(continental.length, 4);
+
+  assert.deepEqual(buildCellsForBounds(null), []);
+  assert.deepEqual(buildCellsForBounds([NaN, 0, 1, 1]), []);
 });
 
 test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses expected exhaustions', async () => {

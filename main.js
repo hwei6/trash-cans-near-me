@@ -26,6 +26,9 @@ const FETCH_GRID_SIZE_DEG = 0.04;
 const ADAPTIVE_SUBBOX_DEG = 0.02;
 const MIN_FETCH_ZOOM = 12;
 const MAX_CELLS_PER_BATCH = 4;
+const MAX_RAW_GRID_CELLS = 64;
+const FALLBACK_GRID_RADIUS_CELLS = 2;
+const SUBBOX_PARENT_HOLD_MS = 60000;
 const SEARCH_CELL_RADIUS_DEG = 0.025;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
 const MOVEEND_DEBOUNCE_MS = 250;
@@ -862,9 +865,88 @@ export function bboxesIntersect(a, b) {
   return ba.west <= bb.east && ba.east >= bb.west && ba.south <= bb.north && ba.north >= bb.south;
 }
 
+export function buildCellsForBounds(
+  bounds,
+  centerLngLat = null,
+  {
+    gridSizeDeg = FETCH_GRID_SIZE_DEG,
+    maxCells = MAX_CELLS_PER_BATCH,
+    maxRawCells = MAX_RAW_GRID_CELLS,
+    fallbackRadius = FALLBACK_GRID_RADIUS_CELLS
+  } = {}
+) {
+  if (!bounds || !Number.isFinite(gridSizeDeg) || gridSizeDeg <= 0 || maxCells <= 0) return [];
+  const raw = typeof bounds.getSouthWest === 'function' && typeof bounds.getNorthEast === 'function'
+    ? (() => {
+        const sw = bounds.getSouthWest();
+        const ne = bounds.getNorthEast();
+        return { west: sw.lng, south: sw.lat, east: ne.lng, north: ne.lat };
+      })()
+    : normalizeBounds(bounds);
+  if (!raw) return [];
+
+  const minLon = Math.max(-180, Math.min(raw.west, raw.east));
+  const maxLon = Math.min(180, Math.max(raw.west, raw.east));
+  const minLat = Math.max(-85, Math.min(raw.south, raw.north));
+  const maxLat = Math.min(85, Math.max(raw.south, raw.north));
+
+  const effCenter = Array.isArray(centerLngLat) && centerLngLat.length >= 2 &&
+    Number.isFinite(centerLngLat[0]) && Number.isFinite(centerLngLat[1])
+    ? [Math.max(-180, Math.min(180, centerLngLat[0])), Math.max(-85, Math.min(85, centerLngLat[1]))]
+    : (typeof bounds.getCenter === 'function'
+        ? (() => {
+            const c = bounds.getCenter();
+            return [Math.max(-180, Math.min(180, c.lng)), Math.max(-85, Math.min(85, c.lat))];
+          })()
+        : [(minLon + maxLon) / 2, (minLat + maxLat) / 2]);
+
+  const minLonIdx = Math.floor(-180 / gridSizeDeg);
+  const maxLonIdx = Math.floor((180 - 1e-9) / gridSizeDeg);
+  const minLatIdx = Math.floor(-85 / gridSizeDeg);
+  const maxLatIdx = Math.floor((85 - 1e-9) / gridSizeDeg);
+
+  let lonStart = Math.max(minLonIdx, Math.floor(minLon / gridSizeDeg));
+  let lonEnd = Math.min(maxLonIdx, Math.floor(maxLon / gridSizeDeg));
+  let latStart = Math.max(minLatIdx, Math.floor(minLat / gridSizeDeg));
+  let latEnd = Math.min(maxLatIdx, Math.floor(maxLat / gridSizeDeg));
+
+  const rawCols = Math.max(0, lonEnd - lonStart + 1);
+  const rawRows = Math.max(0, latEnd - latStart + 1);
+  if (rawCols * rawRows > maxRawCells) {
+    const cLonIdx = Math.floor(effCenter[0] / gridSizeDeg);
+    const cLatIdx = Math.floor(effCenter[1] / gridSizeDeg);
+    lonStart = Math.max(minLonIdx, cLonIdx - fallbackRadius);
+    lonEnd = Math.min(maxLonIdx, cLonIdx + fallbackRadius);
+    latStart = Math.max(minLatIdx, cLatIdx - fallbackRadius);
+    latEnd = Math.min(maxLatIdx, cLatIdx + fallbackRadius);
+  }
+
+  const cells = [];
+  for (let lonIndex = lonStart; lonIndex <= lonEnd; lonIndex++) {
+    for (let latIndex = latStart; latIndex <= latEnd; latIndex++) {
+      const west = Math.max(-180, lonIndex * gridSizeDeg);
+      const south = Math.max(-85, latIndex * gridSizeDeg);
+      const east = Math.min(180, west + gridSizeDeg);
+      const north = Math.min(85, south + gridSizeDeg);
+      const midLon = (west + east) / 2;
+      const midLat = (south + north) / 2;
+      const dist = (midLon - effCenter[0]) ** 2 + (midLat - effCenter[1]) ** 2;
+      cells.push({ id: `${lonIndex}:${latIndex}`, bbox: [west, south, east, north], dist });
+    }
+  }
+  cells.sort((a, b) => a.dist - b.dist);
+  return cells.slice(0, maxCells);
+}
+
+export function recordCompletedSubBox(state, parentId, bbox, now = Date.now()) {
+  if (!state || !state.completedSubBoxes || !parentId || !Array.isArray(bbox)) return;
+  state.completedSubBoxes.set(parentId, { bbox: bbox.slice(), ts: now });
+}
+
 export function createQueueState() {
   return {
     completedCells: new Map(),
+    completedSubBoxes: new Map(),
     requestedCells: new Set(),
     queue: [],
     activeToken: null,
@@ -890,7 +972,10 @@ export function cancelQueuedCells(
   }
   const active = state.activeToken;
   if (active && !active.aborted) {
-    if (keepCellIds && keepCellIds.has(active.id)) {
+    const matchesKeep = Boolean(
+      keepCellIds && (keepCellIds.has(active.id) || (active.parentId && keepCellIds.has(active.parentId)))
+    );
+    if (matchesKeep) {
       if (includeForced) active.force = true;
       keptActive = true;
     } else if (includeForced || !active.force) {
@@ -917,19 +1002,41 @@ export function cancelQueuedCells(
   return { keptActive, abortedActive };
 }
 
-export function enqueueCellEntries(state, cells, { prioritize = false, force = false } = {}) {
+export function enqueueCellEntries(
+  state,
+  cells,
+  { prioritize = false, force = false, viewCenter = null, now = Date.now(), holdMs = SUBBOX_PARENT_HOLD_MS } = {}
+) {
   if (!Array.isArray(cells) || !cells.length) return 0;
   let queued = 0;
   const ordered = prioritize ? [...cells].reverse() : cells;
   for (const cell of ordered) {
     if (state.completedCells.has(cell.id) || state.requestedCells.has(cell.id)) continue;
+    // Skip re-fetching the oversized parent cell automatically while its sub-box is pending or recently hit.
+    if (!cell.isSubBox && !force) {
+      const hasPendingSub = Boolean(
+        (state.activeToken && !state.activeToken.aborted && state.activeToken.parentId === cell.id) ||
+        state.queue.some((q) => q.isSubBox && q.parentId === cell.id)
+      );
+      if (hasPendingSub) continue;
+      if (state.completedSubBoxes) {
+        const hold = state.completedSubBoxes.get(cell.id);
+        if (hold && (now - hold.ts) < holdMs) {
+          const insideHold = !Array.isArray(viewCenter) || isCoordInBounds(viewCenter, normalizeBounds(hold.bbox));
+          if (insideHold) continue;
+        } else if (hold) {
+          state.completedSubBoxes.delete(cell.id);
+        }
+      }
+    }
     state.requestedCells.add(cell.id);
     const payload = {
       id: cell.id,
       bbox: cell.bbox,
       force: Boolean(force),
       retries: Number.isFinite(cell.retries) ? cell.retries : 0,
-      isSubBox: Boolean(cell.isSubBox)
+      isSubBox: Boolean(cell.isSubBox),
+      parentId: cell.parentId || null
     };
     if (prioritize) {
       state.queue.unshift(payload);
@@ -948,6 +1055,8 @@ export function beginActiveCell(state, cell, controller) {
     id: cell.id,
     bbox: cell.bbox,
     force: Boolean(cell.force),
+    isSubBox: Boolean(cell.isSubBox),
+    parentId: cell.parentId || null,
     controller,
     aborted: false
   };
@@ -1211,13 +1320,26 @@ export function buildCenterSubBox(bbox, targetSizeDeg = ADAPTIVE_SUBBOX_DEG, cen
   ];
 }
 
+export function buildSubBoxCellId(parentId, bbox) {
+  const [w, s, e, n] = bbox.map((v) => v.toFixed(4));
+  return `${parentId}:sub:${s},${w},${n},${e}`;
+}
+
 export function computeAdaptiveRetryCell(cell, err, centerLngLat = null, subBoxSizeDeg = ADAPTIVE_SUBBOX_DEG) {
   if (!cell || !Array.isArray(cell.bbox)) return null;
   const retries = cell.retries || 0;
   if (isTimeoutError(err) && !cell.isSubBox) {
     const subBox = buildCenterSubBox(cell.bbox, subBoxSizeDeg, centerLngLat);
     if (subBox) {
-      return { ...cell, bbox: subBox, isSubBox: true, retries: retries + 1 };
+      const parentId = cell.parentId || cell.id;
+      return {
+        ...cell,
+        id: buildSubBoxCellId(parentId, subBox),
+        parentId,
+        bbox: subBox,
+        isSubBox: true,
+        retries: retries + 1
+      };
     }
   }
   if (err?.allMirrorsUnavailable && retries < 1) {
@@ -2128,6 +2250,7 @@ function initApp() {
     }
     ALL_FEATURES = [];
     COMPLETED_CELLS.clear();
+    queueState.completedSubBoxes.clear();
     GEOCODE_CACHE.clear();
     if (activePopup) {
       activePopup.remove();
@@ -2186,53 +2309,11 @@ function initApp() {
     }
   }
 
-  function quantize(value) {
-    return Math.floor(value / FETCH_GRID_SIZE_DEG);
-  }
-
-  function cellId(lonIndex, latIndex) {
-    return `${lonIndex}:${latIndex}`;
-  }
-
-  function buildCellBounds(lonIndex, latIndex) {
-    const west = lonIndex * FETCH_GRID_SIZE_DEG;
-    const south = latIndex * FETCH_GRID_SIZE_DEG;
-    const east = west + FETCH_GRID_SIZE_DEG;
-    const north = south + FETCH_GRID_SIZE_DEG;
-    return [
-      Math.max(-180, west),
-      Math.max(-85, south),
-      Math.min(180, east),
-      Math.min(85, north)
-    ];
-  }
-
   function cellsForBounds(bounds, centerLngLat = null) {
-    if (!bounds) return [];
-    const sw = bounds.getSouthWest();
-    const ne = bounds.getNorthEast();
-    const effCenter = Array.isArray(centerLngLat) && centerLngLat.length >= 2
-      ? centerLngLat
-      : (bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : [(sw.lng + ne.lng) / 2, (sw.lat + ne.lat) / 2]);
-    const lonStart = quantize(sw.lng);
-    const lonEnd = quantize(ne.lng);
-    const latStart = quantize(sw.lat);
-    const latEnd = quantize(ne.lat);
-    const cells = [];
-    for (let lonIndex = Math.min(lonStart, lonEnd); lonIndex <= Math.max(lonStart, lonEnd); lonIndex++) {
-      for (let latIndex = Math.min(latStart, latEnd); latIndex <= Math.max(latStart, latEnd); latIndex++) {
-        const bbox = buildCellBounds(lonIndex, latIndex);
-        const midLon = (bbox[0] + bbox[2]) / 2;
-        const midLat = (bbox[1] + bbox[3]) / 2;
-        const dist = (midLon - effCenter[0]) ** 2 + (midLat - effCenter[1]) ** 2;
-        cells.push({ id: cellId(lonIndex, latIndex), bbox, dist });
-      }
-    }
-    cells.sort((a, b) => a.dist - b.dist);
-    return cells.slice(0, MAX_CELLS_PER_BATCH);
+    return buildCellsForBounds(bounds, centerLngLat);
   }
 
-  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null) {
+  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false } = {}) {
     if (!Array.isArray(newFeatures) || !newFeatures.length) return 0;
     const tagged = sourceCellId
       ? newFeatures.map((f) => ({
@@ -2247,7 +2328,7 @@ function initApp() {
     overpassFailureState = null;
     queueState.lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
-    saveCache();
+    if (!deferSave) saveCache();
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
     setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
@@ -2287,6 +2368,17 @@ function initApp() {
       setStatus('Offline: showing cached bins.', { clearAfterMs: 3200, force: true });
       return;
     }
+    if (map.getZoom() < MIN_FETCH_ZOOM) {
+      if (backoffRetryTimer) {
+        clearTimeout(backoffRetryTimer);
+        backoffRetryTimer = null;
+      }
+      BACKOFF_UNTIL_MS = 0;
+      overpassFailureState = null;
+      cancelPendingCells({ includeForced: false });
+      setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
+      return;
+    }
     const now = Date.now();
     const unlocked = relaxOverpassCooldownsForManualAction(overpassMirrorState, {
       minElapsedMs: OVERPASS_MANUAL_RETRY_MIN_WAIT_MS,
@@ -2310,10 +2402,6 @@ function initApp() {
     BACKOFF_UNTIL_MS = 0;
     overpassFailureState = null;
 
-    if (queueState.queue.length > 0 && queueState.queue[0].isSubBox) {
-      processFetchQueue();
-      return;
-    }
     const bounds = map.getBounds();
     const center = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
     const targetCells = cellsForBounds(bounds, center);
@@ -2321,9 +2409,19 @@ function initApp() {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
       return;
     }
+    const subIdx = queueState.queue.findIndex((q) => q.isSubBox && q.parentId === targetCells[0].id);
+    if (subIdx >= 0) {
+      if (subIdx > 0) {
+        const [subCell] = queueState.queue.splice(subIdx, 1);
+        queueState.queue.unshift(subCell);
+      }
+      processFetchQueue();
+      return;
+    }
     cancelPendingCells({ includeForced: true, abortActive: true });
     // Only clear the viewport-center cell completion so cached bins remain intact.
     COMPLETED_CELLS.delete(targetCells[0].id);
+    queueState.completedSubBoxes.delete(targetCells[0].id);
     enqueueCells(targetCells, { prioritize: true, force: true });
   }
 
@@ -2380,11 +2478,16 @@ function initApp() {
       BACKOFF_UNTIL_MS = 0;
       lastOverpassFailureKind = null;
       overpassFailureState = null;
-      const added = integrateFeatures(features, 'Overpass', cell.id);
+      const added = integrateFeatures(features, 'Overpass', cell.id, { deferSave: true });
       queueState.batchAdded += added;
       COMPLETED_CELLS.set(cell.id, Date.now());
+      if (cell.isSubBox && cell.parentId) {
+        recordCompletedSubBox(queueState, cell.parentId, cell.bbox);
+      } else {
+        queueState.completedSubBoxes.delete(cell.id);
+      }
+      saveCache();
       if (!added) {
-        saveCache();
         if (!queueState.queue.length && queueState.batchAdded === 0 && (Date.now() - queueState.lastAddedTs > 5000)) {
           setStatus('No new bins found in this area.', { clearAfterMs: 2200, force: true });
         } else if (!queueState.queue.length && STATUS.textContent === 'Loading bins...') {
@@ -2474,14 +2577,18 @@ function initApp() {
     const force = Boolean(options.force);
     if (!force && map.getZoom() < MIN_FETCH_ZOOM) {
       cancelPendingCells({ includeForced: false, abortActive: true });
-      if (Date.now() - LAST_ZOOM_HINT_TS > 3000) {
-        setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000 });
+      const hadFailure = Boolean(overpassFailureState);
+      if (hadFailure) {
+        overpassFailureState = null;
+      }
+      if (hadFailure || Date.now() - LAST_ZOOM_HINT_TS > 3000) {
+        setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: hadFailure });
         LAST_ZOOM_HINT_TS = Date.now();
       }
       return;
     }
     const center = options.center || (bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : null);
-    enqueueCells(cellsForBounds(bounds, center), options);
+    enqueueCells(cellsForBounds(bounds, center), { ...options, viewCenter: center });
   }
 
   function compactBoundsAround([lon, lat], radiusDeg = SEARCH_CELL_RADIUS_DEG) {
