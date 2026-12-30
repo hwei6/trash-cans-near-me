@@ -3,6 +3,10 @@ export const OVERPASS_ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter'
 ];
 const GEOCODE_ENDPOINT = 'https://photon.komoot.io/api/';
+const SNAPSHOT_INDEX_URL = './data/snapshots/index.json';
+const SNAPSHOT_BASE_DIR = './data/snapshots/';
+const SNAPSHOT_MANIFEST_TIMEOUT_MS = 2000;
+const SNAPSHOT_FETCH_TIMEOUT_MS = 15000;
 
 const LS_FEATURES_KEY = 'tcnm:features:v2';
 const LS_CELLS_KEY = 'tcnm:cells:v2';
@@ -206,7 +210,7 @@ export function classifyFeature(props = {}) {
 }
 
 const COMPACT_TAG_KEYS = new Set([
-  '@id', '__cell', '__class', 'source',
+  '@id', '__cell', '__class', '__source', '__snapshot', 'source',
   'name', 'amenity', 'waste', 'waste:disposal',
   'vending', 'operator', 'access', 'note', 'description', 'notes'
 ]);
@@ -249,6 +253,171 @@ export function compactFeature(feature) {
   };
 }
 
+export function isSnapshotFeature(feature) {
+  return Boolean(feature?.properties?.__source === 'snapshot');
+}
+
+export function filterLiveFeaturesForCache(features) {
+  return (Array.isArray(features) ? features : []).filter((f) => !isSnapshotFeature(f));
+}
+
+export function hasSnapshotOverlap(existingFeatures, incomingFeatures, cellBBox = null, loadedRegions = []) {
+  if (cellBBox && Array.isArray(loadedRegions) && loadedRegions.length) {
+    if (findIntersectingSnapshotRegions(loadedRegions, cellBBox).length > 0) {
+      return true;
+    }
+  }
+  if (!Array.isArray(existingFeatures) || !existingFeatures.length || !Array.isArray(incomingFeatures) || !incomingFeatures.length) {
+    return false;
+  }
+  const snapshotKeys = new Set();
+  for (const f of existingFeatures) {
+    if (isSnapshotFeature(f)) {
+      const key = featureKey(f);
+      if (key) snapshotKeys.add(key);
+    }
+  }
+  if (!snapshotKeys.size) return false;
+  for (const f of incomingFeatures) {
+    const key = featureKey(f);
+    if (key && snapshotKeys.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function filterPersistedCompletedCells(completedCells, sessionOnlyCells) {
+  const entries = completedCells instanceof Map
+    ? completedCells.entries()
+    : Object.entries(completedCells || {});
+  const excluded = sessionOnlyCells instanceof Set
+    ? sessionOnlyCells
+    : new Set(sessionOnlyCells || []);
+  const out = {};
+  for (const [id, ts] of entries) {
+    if (!excluded.has(id)) {
+      out[id] = ts;
+    }
+  }
+  return out;
+}
+
+const SNAPSHOT_ID_RE = /^[a-z0-9-]+$/;
+const SNAPSHOT_FILE_NAME_RE = /^[a-z0-9-]+\.json$/;
+
+function sanitizeSnapshotFileUrl(rawFile) {
+  if (typeof rawFile !== 'string') return null;
+  const trimmed = rawFile.trim();
+  let fileName = trimmed;
+  if (trimmed.startsWith('./data/snapshots/')) {
+    fileName = trimmed.slice('./data/snapshots/'.length);
+  } else if (trimmed.startsWith('data/snapshots/')) {
+    fileName = trimmed.slice('data/snapshots/'.length);
+  }
+  if (!SNAPSHOT_FILE_NAME_RE.test(fileName)) return null;
+  return `${SNAPSHOT_BASE_DIR}${fileName}`;
+}
+
+export function parseSnapshotManifest(raw) {
+  if (!raw || typeof raw !== 'object' || raw.version !== 1 || !Array.isArray(raw.regions)) {
+    return { version: 1, updatedAt: null, regions: [] };
+  }
+  const seen = new Set();
+  const regions = [];
+  for (const entry of raw.regions) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    const count = Number(entry.count);
+    if (!id || !SNAPSHOT_ID_RE.test(id) || seen.has(id)) continue;
+    if (!name || !Number.isFinite(count) || count <= 0) continue;
+    if (!Array.isArray(entry.bbox) || entry.bbox.length !== 4 || !entry.bbox.every(Number.isFinite)) continue;
+    const [w, s, e, n] = entry.bbox;
+    if (w >= e || s >= n) continue;
+    const url = sanitizeSnapshotFileUrl(entry.file);
+    if (!url) continue;
+    seen.add(id);
+    regions.push({
+      id,
+      name,
+      bbox: [w, s, e, n],
+      file: url,
+      count,
+      generatedAt: typeof entry.generatedAt === 'string' ? entry.generatedAt : null
+    });
+  }
+  return {
+    version: 1,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    regions
+  };
+}
+
+export function expandSnapshotItem(item, regionId) {
+  if (!Array.isArray(item) || item.length < 4) return null;
+  const [id, lon, lat, cls, rawProps] = item;
+  if (id === undefined || id === null || id === '') return null;
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+  if (lon < -180 || lon > 180 || lat < -90 || lat > 90) return null;
+  const extraProps = rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps) ? rawProps : {};
+  const rawCls = typeof cls === 'string' ? cls.toLowerCase() : '';
+  const resolvedCls = CATEGORY_META[rawCls] ? rawCls : classifyFeature(extraProps);
+  const idStr = String(id);
+  const atId = idStr.includes('/') ? idStr : `node/${idStr}`;
+  return {
+    type: 'Feature',
+    properties: {
+      ...extraProps,
+      '@id': atId,
+      source: 'OpenStreetMap',
+      __class: resolvedCls,
+      __source: 'snapshot',
+      __snapshot: regionId
+    },
+    geometry: { type: 'Point', coordinates: [lon, lat] }
+  };
+}
+
+export function expandSnapshotPayload(payload, regionId) {
+  if (!payload || typeof payload !== 'object' || payload.version !== 1 || !Array.isArray(payload.items)) {
+    return null;
+  }
+  const features = [];
+  for (const item of payload.items) {
+    const feature = expandSnapshotItem(item, regionId);
+    if (feature) features.push(feature);
+  }
+  return features;
+}
+
+export function findIntersectingSnapshotRegions(regions, bounds) {
+  if (!Array.isArray(regions) || !regions.length || !bounds) return [];
+  const raw = typeof bounds.getSouthWest === 'function' && typeof bounds.getNorthEast === 'function'
+    ? {
+        west: bounds.getSouthWest().lng,
+        south: bounds.getSouthWest().lat,
+        east: bounds.getNorthEast().lng,
+        north: bounds.getNorthEast().lat
+      }
+    : bounds;
+  return regions.filter((r) => r && bboxesIntersect(r.bbox, raw));
+}
+
+export function isBBoxCoveredByRegions(bbox, regions) {
+  const b = normalizeBounds(bbox);
+  if (!b || !Array.isArray(regions) || !regions.length) return false;
+  const eps = 1e-9;
+  return regions.some((region) => {
+    const r = normalizeBounds(region?.bbox || region);
+    if (!r) return false;
+    return b.west >= r.west - eps &&
+      b.east <= r.east + eps &&
+      b.south >= r.south - eps &&
+      b.north <= r.north + eps;
+  });
+}
+
 export function featureKey(f) {
   if (f?.properties && f.properties['@id'] !== undefined && f.properties['@id'] !== null && f.properties['@id'] !== '') {
     return String(f.properties['@id']);
@@ -269,10 +438,77 @@ export function mergeDedup(existing, incoming) {
   for (const f of incoming || []) {
     const key = featureKey(f);
     if (!key) continue;
-    if (!mergedMap.has(key)) added += 1;
+    const prev = mergedMap.get(key);
+    if (!prev) {
+      added += 1;
+      mergedMap.set(key, f);
+      continue;
+    }
+    if (isSnapshotFeature(prev) && !isSnapshotFeature(f)) {
+      const prevProps = prev.properties || {};
+      const nextProps = f.properties || {};
+      const mergedProps = compactProperties({
+        ...prevProps,
+        ...nextProps,
+        __source: 'snapshot'
+      });
+      if (prevProps.__snapshot !== undefined && prevProps.__snapshot !== null && prevProps.__snapshot !== '') {
+        mergedProps.__snapshot = prevProps.__snapshot;
+      } else {
+        delete mergedProps.__snapshot;
+      }
+      delete mergedProps.__cell;
+      mergedMap.set(key, {
+        ...f,
+        properties: mergedProps
+      });
+      continue;
+    }
     mergedMap.set(key, f);
   }
   return { merged: [...mergedMap.values()], added };
+}
+
+export function mergeSnapshotFeatures(existing, incoming) {
+  const mergedMap = new Map();
+  for (const f of existing || []) {
+    const key = featureKey(f);
+    if (key) mergedMap.set(key, f);
+  }
+  let added = 0;
+  let upgraded = 0;
+  const invalidatedCells = new Set();
+  for (const f of incoming || []) {
+    const key = featureKey(f);
+    if (!key) continue;
+    const prev = mergedMap.get(key);
+    if (!prev) {
+      added += 1;
+      mergedMap.set(key, f);
+      continue;
+    }
+    const prevProps = prev.properties || {};
+    const nextProps = f.properties || {};
+    const wasSnapshot = prevProps.__source === 'snapshot';
+    const nextSnapshot = nextProps.__source === 'snapshot';
+    const mergedProps = compactProperties({
+      ...prevProps,
+      ...nextProps,
+      ...(nextSnapshot ? { __source: 'snapshot', __snapshot: nextProps.__snapshot } : {})
+    });
+    if (nextSnapshot && (!wasSnapshot || prevProps.__snapshot !== nextProps.__snapshot)) {
+      if (!wasSnapshot && prevProps.__cell !== undefined && prevProps.__cell !== null && String(prevProps.__cell).trim() !== '') {
+        invalidatedCells.add(String(prevProps.__cell));
+      }
+      delete mergedProps.__cell;
+      upgraded += 1;
+    }
+    mergedMap.set(key, {
+      ...f,
+      properties: mergedProps
+    });
+  }
+  return { merged: [...mergedMap.values()], added, upgraded, invalidatedCells };
 }
 
 export function escapeHtml(value) {
@@ -953,10 +1189,14 @@ export function shouldSkipCellEntry(
     now = Date.now(),
     holdMs = SUBBOX_PARENT_HOLD_MS,
     skipCompleted = true,
-    skipRequested = true
+    skipRequested = true,
+    coveringRegions = null
   } = {}
 ) {
   if (!state || !cell) return true;
+  if (Array.isArray(coveringRegions) && coveringRegions.length && isBBoxCoveredByRegions(cell.bbox, coveringRegions)) {
+    return true;
+  }
   if (skipCompleted && state.completedCells.has(cell.id)) return true;
   if (skipRequested && state.requestedCells.has(cell.id)) return true;
   // Skip re-fetching the oversized parent cell automatically while its sub-box is pending or recently hit.
@@ -1104,6 +1344,41 @@ export function cancelQueuedCells(
     state.lastAddedTs = 0;
   }
   return { keptActive, abortedActive };
+}
+
+export function cancelCoveredCellsInQueue(state, coveringRegions) {
+  let cancelledQueued = 0;
+  let abortedActive = false;
+  if (!state || !Array.isArray(coveringRegions) || !coveringRegions.length) {
+    return { cancelledQueued, abortedActive, shouldResume: false };
+  }
+  for (let i = state.queue.length - 1; i >= 0; i--) {
+    const entry = state.queue[i];
+    if (!entry.force && isBBoxCoveredByRegions(entry.bbox, coveringRegions)) {
+      state.requestedCells.delete(entry.id);
+      state.queue.splice(i, 1);
+      cancelledQueued += 1;
+    }
+  }
+  const active = state.activeToken;
+  if (active && !active.aborted && !active.force && isBBoxCoveredByRegions(active.bbox, coveringRegions)) {
+    active.aborted = true;
+    state.requestedCells.delete(active.id);
+    state.activeToken = null;
+    abortedActive = true;
+    if (active.controller && typeof active.controller.abort === 'function') {
+      try {
+        active.controller.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+  }
+  return {
+    cancelledQueued,
+    abortedActive,
+    shouldResume: Boolean(state.queue.length > 0 && !state.activeToken)
+  };
 }
 
 export function enqueueCellEntries(
@@ -1892,6 +2167,7 @@ function initApp() {
 
   const queueState = createQueueState();
   const COMPLETED_CELLS = queueState.completedCells;
+  const SESSION_ONLY_COMPLETED_CELLS = new Set();
   const overpassMirrorState = createOverpassMirrorState(
     OVERPASS_ENDPOINTS,
     loadStickyMirrorIndex(getSafeSessionStorage(), OVERPASS_ENDPOINTS.length)
@@ -1904,6 +2180,13 @@ function initApp() {
   const followupScheduler = createFollowupBatchScheduler();
   let LAST_ZOOM_HINT_TS = 0;
   const GEOCODE_CACHE = new Map();
+  let mapLoaded = false;
+  let snapshotRegions = [];
+  let snapshotManifestReady = false;
+  let snapshotManifestPromise = null;
+  const loadedSnapshots = new Set();
+  const loadingSnapshots = new Map();
+  const failedSnapshots = new Set();
 
   function loadUnitPreference() {
     try {
@@ -2234,39 +2517,52 @@ function initApp() {
   }
 
   function trimFeaturesToBudget() {
-    const trimmed = trimFeatureListToBudget(ALL_FEATURES, COMPLETED_CELLS, MAX_CACHED_FEATURES);
-    ALL_FEATURES = trimmed.features;
+    const liveFeatures = filterLiveFeaturesForCache(ALL_FEATURES);
+    const trimmed = trimFeatureListToBudget(liveFeatures, COMPLETED_CELLS, MAX_CACHED_FEATURES);
     if (trimmed.cells.size !== COMPLETED_CELLS.size) {
       COMPLETED_CELLS.clear();
       trimmed.cells.forEach((ts, id) => COMPLETED_CELLS.set(id, ts));
+      for (const id of [...SESSION_ONLY_COMPLETED_CELLS]) {
+        if (!COMPLETED_CELLS.has(id)) SESSION_ONLY_COMPLETED_CELLS.delete(id);
+      }
     }
+    if (trimmed.features.length !== liveFeatures.length) {
+      const keptLive = new Set(trimmed.features);
+      ALL_FEATURES = ALL_FEATURES.filter((f) => isSnapshotFeature(f) || keptLive.has(f));
+    }
+    return trimmed.features;
   }
 
-  function writeCachePayload() {
-    const cellsObj = Object.fromEntries(COMPLETED_CELLS.entries());
-    localStorage.setItem(LS_FEATURES_KEY, JSON.stringify(ALL_FEATURES));
+  function writeCachePayload(liveFeatures = filterLiveFeaturesForCache(ALL_FEATURES)) {
+    const cellsObj = filterPersistedCompletedCells(COMPLETED_CELLS, SESSION_ONLY_COMPLETED_CELLS);
+    localStorage.setItem(LS_FEATURES_KEY, JSON.stringify(liveFeatures));
     localStorage.setItem(LS_CELLS_KEY, JSON.stringify(cellsObj));
   }
 
   function saveCache() {
     try {
       clearLegacyKeys();
-      trimFeaturesToBudget();
-      writeCachePayload();
+      const liveFeatures = trimFeaturesToBudget();
+      writeCachePayload(liveFeatures);
     } catch (err) {
       if (err?.name === 'SecurityError') {
         console.warn('Cache write failed', err);
         return;
       }
       let lastErr = err;
+      let liveFeatures = filterLiveFeaturesForCache(ALL_FEATURES);
       for (let attempt = 0; attempt < 3 && COMPLETED_CELLS.size > 0; attempt++) {
         try {
           const sortedCells = [...COMPLETED_CELLS.entries()].sort((a, b) => a[1] - b[1]);
           const dropCount = Math.max(1, Math.ceil(sortedCells.length / 2));
           const dropIds = new Set(sortedCells.slice(0, dropCount).map(([id]) => id));
-          dropIds.forEach((id) => COMPLETED_CELLS.delete(id));
-          ALL_FEATURES = ALL_FEATURES.filter((f) => !dropIds.has(f.properties?.__cell));
-          writeCachePayload();
+          dropIds.forEach((id) => {
+            COMPLETED_CELLS.delete(id);
+            SESSION_ONLY_COMPLETED_CELLS.delete(id);
+          });
+          liveFeatures = liveFeatures.filter((f) => !dropIds.has(f.properties?.__cell));
+          ALL_FEATURES = ALL_FEATURES.filter((f) => isSnapshotFeature(f) || !dropIds.has(f.properties?.__cell));
+          writeCachePayload(liveFeatures);
           return;
         } catch (retryErr) {
           lastErr = retryErr;
@@ -2274,6 +2570,115 @@ function initApp() {
       }
       console.warn('Cache write failed', err, lastErr);
     }
+  }
+
+  function getCoveringSnapshotRegions() {
+    if (!snapshotRegions.length) return [];
+    return snapshotRegions.filter((r) => loadedSnapshots.has(r.id) || loadingSnapshots.has(r.id));
+  }
+
+  function cancelSnapshotCoveredQueuedCells() {
+    const covering = getCoveringSnapshotRegions();
+    if (!covering.length) return;
+    const { cancelledQueued, abortedActive, shouldResume } = cancelCoveredCellsInQueue(queueState, covering);
+    if (shouldResume) {
+      processFetchQueue();
+    } else if ((cancelledQueued > 0 || abortedActive) && !queueState.activeToken && !queueState.queue.length) {
+      if (STATUS.textContent === 'Loading bins...') {
+        setStatus('', { clearAfterMs: 0, force: true });
+      }
+    }
+  }
+
+  function loadSnapshotRegion(region) {
+    if (!region || loadedSnapshots.has(region.id) || loadingSnapshots.has(region.id) || failedSnapshots.has(region.id)) {
+      return false;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SNAPSHOT_FETCH_TIMEOUT_MS);
+    const promise = (async () => {
+      try {
+        const resp = await fetch(region.file, { credentials: 'same-origin', signal: controller.signal });
+        if (!resp.ok) {
+          throw new Error(`Snapshot fetch failed (${resp.status}): ${region.id}`);
+        }
+        const payload = await resp.json();
+        const features = expandSnapshotPayload(payload, region.id);
+        if (!features) {
+          throw new Error(`Invalid snapshot payload: ${region.id}`);
+        }
+        if (features.length) {
+          const added = integrateFeatures(features, `${region.name} snapshot`, null, {
+            deferSave: true,
+            upgradeSnapshots: true
+          });
+          loadingSnapshots.delete(region.id);
+          loadedSnapshots.add(region.id);
+          if (!added && hasVisibleBinsInViewport()) {
+            overpassFailureState = null;
+          }
+          if (LAST_USER_LOCATION && added > 0) {
+            const [w, s, e, n] = region.bbox;
+            if (LAST_USER_LOCATION.lng >= w && LAST_USER_LOCATION.lng <= e &&
+                LAST_USER_LOCATION.lat >= s && LAST_USER_LOCATION.lat <= n) {
+              announceNearestBinIfClose();
+            }
+          }
+        } else {
+          loadingSnapshots.delete(region.id);
+          loadedSnapshots.add(region.id);
+        }
+      } catch {
+        loadingSnapshots.delete(region.id);
+        failedSnapshots.add(region.id);
+        if (mapLoaded && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM) {
+          const currentBounds = map.getBounds();
+          if (currentBounds && findIntersectingSnapshotRegions([region], currentBounds).length) {
+            queueCellsForBounds(currentBounds, { prioritize: true });
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    loadingSnapshots.set(region.id, promise);
+    cancelSnapshotCoveredQueuedCells();
+    return true;
+  }
+
+  function ensureSnapshotsForBounds(bounds) {
+    if (!bounds || !snapshotRegions.length) return 0;
+    const matches = findIntersectingSnapshotRegions(snapshotRegions, bounds);
+    let started = 0;
+    for (const region of matches) {
+      if (loadSnapshotRegion(region)) started += 1;
+    }
+    return started;
+  }
+
+  function loadSnapshotManifest() {
+    if (snapshotManifestPromise) return snapshotManifestPromise;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SNAPSHOT_MANIFEST_TIMEOUT_MS);
+    snapshotManifestPromise = (async () => {
+      try {
+        const resp = await fetch(SNAPSHOT_INDEX_URL, { credentials: 'same-origin', signal: controller.signal });
+        if (!resp.ok) return;
+        const raw = await resp.json();
+        const manifest = parseSnapshotManifest(raw);
+        snapshotRegions = manifest.regions;
+      } catch {
+        // Fail open to live Overpass when manifest is missing, invalid, or offline.
+      } finally {
+        clearTimeout(timer);
+        snapshotManifestReady = true;
+      }
+      if (mapLoaded && snapshotRegions.length && map.getZoom() >= MIN_FETCH_ZOOM) {
+        ensureSnapshotsForBounds(map.getBounds());
+        cancelSnapshotCoveredQueuedCells();
+      }
+    })();
+    return snapshotManifestPromise;
   }
 
   function restoreCache() {
@@ -2296,21 +2701,24 @@ function initApp() {
       Object.entries(activeCells).forEach(([id, ts]) => COMPLETED_CELLS.set(id, ts));
 
       const stats = { compacted: 0 };
-      ALL_FEATURES = ensureClassified(parsedFeatures, stats).filter((f) => {
+      const restoredLive = ensureClassified(parsedFeatures, stats).filter((f) => {
+        if (isSnapshotFeature(f)) return false;
         const cell = f.properties?.__cell;
         if (!cell) return false;
         return !expiredIds.has(cell) && COMPLETED_CELLS.has(cell);
       });
+      const existingSnapshots = ALL_FEATURES.filter(isSnapshotFeature);
+      ALL_FEATURES = existingSnapshots.length ? mergeDedup(existingSnapshots, restoredLive).merged : restoredLive;
 
-      if (expiredIds.size > 0 || ALL_FEATURES.length !== parsedFeatures.length || stats.compacted > 0) {
+      if (expiredIds.size > 0 || restoredLive.length !== parsedFeatures.length || stats.compacted > 0) {
         saveCache();
       }
 
       applyFilterToSource(ACTIVE_FILTER);
       updateFilterCounts();
       if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
-      if (ALL_FEATURES.length) {
-        setStatus(`Loaded ${ALL_FEATURES.length} cached bins.`, { clearAfterMs: 2600 });
+      if (restoredLive.length) {
+        setStatus(`Loaded ${restoredLive.length} cached bins.`, { clearAfterMs: 2600 });
       }
       return true;
     } catch (err) {
@@ -2318,7 +2726,8 @@ function initApp() {
       localStorage.removeItem(LS_FEATURES_KEY);
       localStorage.removeItem(LS_CELLS_KEY);
       COMPLETED_CELLS.clear();
-      ALL_FEATURES = [];
+      SESSION_ONLY_COMPLETED_CELLS.clear();
+      ALL_FEATURES = ALL_FEATURES.filter(isSnapshotFeature);
       return false;
     }
   }
@@ -2345,9 +2754,12 @@ function initApp() {
       lastOverpassFailureKind = null;
       overpassFailureState = null;
     }
-    ALL_FEATURES = [];
+    // Clear live localStorage bins while keeping loaded snapshot coverage intact.
+    ALL_FEATURES = ALL_FEATURES.filter(isSnapshotFeature);
     COMPLETED_CELLS.clear();
+    SESSION_ONLY_COMPLETED_CELLS.clear();
     queueState.completedSubBoxes.clear();
+    failedSnapshots.clear();
     GEOCODE_CACHE.clear();
     if (activePopup) {
       activePopup.remove();
@@ -2393,7 +2805,11 @@ function initApp() {
 
     const remainingBackoffMs = Math.max(0, BACKOFF_UNTIL_MS - Date.now());
     const willReload = clearGen === queueState.generation && navigator.onLine !== false && map.getZoom() >= MIN_FETCH_ZOOM;
-    if (willReload && remainingBackoffMs > 0) {
+    if (willReload) {
+      ensureSnapshotsForBounds(map.getBounds());
+    }
+    const hasUncoveredViewport = willReload && cellsForBounds(map.getBounds(), null, { force: false }).length > 0;
+    if (hasUncoveredViewport && remainingBackoffMs > 0) {
       const retryMsg = formatOverpassBackoffMessage(lastOverpassFailureKind, remainingBackoffMs);
       overpassFailureState = { kind: lastOverpassFailureKind || 'failed', message: retryMsg };
       setStatus(`${msg} ${retryMsg}`, { clearAfterMs: 0, showRetry: true });
@@ -2411,23 +2827,26 @@ function initApp() {
       force = false,
       skipCompleted = true,
       skipRequested = true,
+      skipSnapshotCovered = true,
       viewCenter = centerLngLat,
       maxCells = MAX_CELLS_PER_BATCH,
       now = Date.now()
     } = options;
-    const shouldSkipCell = (skipCompleted || skipRequested)
+    const coveringRegions = skipSnapshotCovered ? getCoveringSnapshotRegions() : null;
+    const shouldSkipCell = (skipCompleted || skipRequested || (coveringRegions && coveringRegions.length))
       ? (cell) => shouldSkipCellEntry(queueState, cell, {
           force,
           viewCenter,
           now,
           skipCompleted,
-          skipRequested
+          skipRequested,
+          coveringRegions
         })
       : null;
     return buildCellsForBounds(bounds, centerLngLat, { maxCells, shouldSkipCell });
   }
 
-  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false } = {}) {
+  function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false, upgradeSnapshots = false } = {}) {
     if (!Array.isArray(newFeatures) || !newFeatures.length) return 0;
     const tagged = sourceCellId
       ? newFeatures.map((f) => ({
@@ -2436,16 +2855,27 @@ function initApp() {
         }))
       : newFeatures;
     const normalized = ensureClassified(tagged);
-    const { merged, added } = mergeDedup(ALL_FEATURES, normalized);
-    if (!added) return 0;
+    const { merged, added, upgraded, invalidatedCells } = upgradeSnapshots
+      ? mergeSnapshotFeatures(ALL_FEATURES, normalized)
+      : { ...mergeDedup(ALL_FEATURES, normalized), upgraded: 0, invalidatedCells: null };
+    if (!added && !upgraded && !(invalidatedCells && invalidatedCells.size)) return 0;
     ALL_FEATURES = merged;
+    let removedCells = 0;
+    if (invalidatedCells && invalidatedCells.size) {
+      for (const cellId of invalidatedCells) {
+        if (COMPLETED_CELLS.delete(cellId)) removedCells += 1;
+        SESSION_ONLY_COMPLETED_CELLS.delete(cellId);
+      }
+    }
     overpassFailureState = null;
-    queueState.lastAddedTs = Date.now();
+    if (added > 0) queueState.lastAddedTs = Date.now();
     applyFilterToSource(ACTIVE_FILTER);
-    if (!deferSave) saveCache();
+    if (!deferSave || removedCells > 0) saveCache();
     updateFilterCounts();
     if (NEAREST_PANEL && !NEAREST_PANEL.hidden) renderNearestPanel();
-    setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
+    if (added > 0) {
+      setStatus(`Added ${added} bins (${sourceLabel}).`, { clearAfterMs: 2600, force: true });
+    }
     return added;
   }
 
@@ -2455,7 +2885,9 @@ function initApp() {
 
   function enqueueCells(cells, options = {}) {
     const queued = enqueueCellEntries(queueState, cells, options);
-    if (queued) processFetchQueue();
+    if (queued || (queueState.queue.length > 0 && !queueState.activeToken)) {
+      processFetchQueue();
+    }
     return queued;
   }
 
@@ -2498,6 +2930,7 @@ function initApp() {
       moveendDebounceTimer = null;
     }
     followupScheduler.cancel({ resetCount: true });
+    ensureSnapshotsForBounds(fetchBounds);
     // Keep requested cells eligible here so repeating a search preserves the active fetch.
     const targetCells = cellsForBounds(fetchBounds, center, { force: true, skipRequested: false });
     const keepCellIds = new Set(targetCells.map((c) => c.id));
@@ -2531,6 +2964,31 @@ function initApp() {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
       return;
     }
+    const bounds = map.getBounds();
+    const center = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
+    for (const region of findIntersectingSnapshotRegions(snapshotRegions, bounds)) {
+      failedSnapshots.delete(region.id);
+    }
+    const startedSnapshots = ensureSnapshotsForBounds(bounds);
+    const uncoveredCells = cellsForBounds(bounds, center, { force: true, skipRequested: false });
+    const targetCells = uncoveredCells.length
+      ? uncoveredCells
+      : cellsForBounds(bounds, center, { force: true, skipCompleted: false, skipRequested: false });
+    if (!targetCells.length) {
+      if (backoffRetryTimer) {
+        clearTimeout(backoffRetryTimer);
+        backoffRetryTimer = null;
+      }
+      BACKOFF_UNTIL_MS = 0;
+      overpassFailureState = null;
+      if (startedSnapshots > 0) {
+        setStatus('Loading regional snapshot...', { force: true });
+      } else {
+        setStatus('', { clearAfterMs: 0, force: true });
+      }
+      return;
+    }
+
     const now = Date.now();
     const unlocked = relaxOverpassCooldownsForManualAction(overpassMirrorState, {
       minElapsedMs: OVERPASS_MANUAL_RETRY_MIN_WAIT_MS,
@@ -2555,16 +3013,6 @@ function initApp() {
     BACKOFF_UNTIL_MS = 0;
     overpassFailureState = null;
 
-    const bounds = map.getBounds();
-    const center = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
-    const uncoveredCells = cellsForBounds(bounds, center, { force: true, skipRequested: false });
-    const targetCells = uncoveredCells.length
-      ? uncoveredCells
-      : cellsForBounds(bounds, center, { skipCompleted: false, skipRequested: false });
-    if (!targetCells.length) {
-      setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
-      return;
-    }
     const subIdx = queueState.queue.findIndex((q) => q.isSubBox && q.parentId === targetCells[0].id);
     if (subIdx >= 0) {
       followupScheduler.cancel({ resetCount: true });
@@ -2580,6 +3028,7 @@ function initApp() {
     // Clear completion only when every cell in view is already complete so cached bins stay intact.
     if (!uncoveredCells.length) {
       COMPLETED_CELLS.delete(targetCells[0].id);
+      SESSION_ONLY_COMPLETED_CELLS.delete(targetCells[0].id);
     }
     queueState.completedSubBoxes.delete(targetCells[0].id);
     enqueueCells(targetCells, { prioritize: true, force: true });
@@ -2643,9 +3092,16 @@ function initApp() {
       BACKOFF_UNTIL_MS = 0;
       lastOverpassFailureKind = null;
       overpassFailureState = null;
+      const loadedRegions = snapshotRegions.filter((r) => loadedSnapshots.has(r.id));
+      const overlapsSnapshot = hasSnapshotOverlap(ALL_FEATURES, features, cell.bbox, loadedRegions);
       addedInCell = integrateFeatures(features, 'Overpass', cell.id, { deferSave: true });
       queueState.batchAdded += addedInCell;
       COMPLETED_CELLS.set(cell.id, Date.now());
+      if (overlapsSnapshot) {
+        SESSION_ONLY_COMPLETED_CELLS.add(cell.id);
+      } else {
+        SESSION_ONLY_COMPLETED_CELLS.delete(cell.id);
+      }
       if (cell.isSubBox && cell.parentId) {
         recordCompletedSubBox(queueState, cell.parentId, cell.bbox);
       } else {
@@ -2763,6 +3219,7 @@ function initApp() {
       }
       return 0;
     }
+    ensureSnapshotsForBounds(bounds);
     const center = options.center || (bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : null);
     return enqueueCells(cellsForBounds(bounds, center, { force, viewCenter: center }), { ...options, viewCenter: center });
   }
@@ -4129,17 +4586,28 @@ function initApp() {
   });
 
   LOCATE_BTN.addEventListener('click', locateOnce);
+  loadSnapshotManifest();
 
   map.on('load', () => {
+    mapLoaded = true;
     addSourcesAndLayers();
     const restored = restoreCache();
     if (!restored) {
       applyFilterToSource(ACTIVE_FILTER);
       updateFilterCounts();
     }
-    queueCellsForBounds(map.getBounds(), { prioritize: true });
-    if (!ALL_FEATURES.length && map.getZoom() < MIN_FETCH_ZOOM && !queueState.activeToken && !queueState.queue.length) {
-      setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
+    const loadGen = queueState.generation;
+    const startInitialLoad = () => {
+      if (loadGen !== queueState.generation) return;
+      queueCellsForBounds(map.getBounds(), { prioritize: true });
+      if (!ALL_FEATURES.length && map.getZoom() < MIN_FETCH_ZOOM && !queueState.activeToken && !queueState.queue.length) {
+        setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
+      }
+    };
+    if (snapshotManifestReady) {
+      startInitialLoad();
+    } else {
+      loadSnapshotManifest().finally(startInitialLoad);
     }
     map.on('moveend', () => {
       followupScheduler.cancel({ resetCount: true });

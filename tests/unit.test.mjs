@@ -1,14 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 import {
   CATEGORY_META,
   classifyFeature,
   compactProperties,
   compactFeature,
+  isSnapshotFeature,
+  filterLiveFeaturesForCache,
+  hasSnapshotOverlap,
+  filterPersistedCompletedCells,
+  parseSnapshotManifest,
+  expandSnapshotItem,
+  expandSnapshotPayload,
+  findIntersectingSnapshotRegions,
+  isBBoxCoveredByRegions,
   featureKey,
   mergeDedup,
+  mergeSnapshotFeatures,
   escapeHtml,
   slugify,
   damerauLevenshtein,
@@ -38,6 +50,7 @@ import {
   createFollowupBatchScheduler,
   recordCompletedSubBox,
   cancelQueuedCells,
+  cancelCoveredCellsInQueue,
   enqueueCellEntries,
   beginActiveCell,
   settleActiveCell,
@@ -61,6 +74,14 @@ import {
   resetOverpassMirrorState,
   fetchOverpassWithFailover
 } from '../main.js';
+import { SNAPSHOT_REGIONS } from '../scripts/snapshot-regions.mjs';
+import {
+  chunkBBox,
+  serializeSnapshotItem,
+  normalizeSnapshotItems,
+  validateOverpassPayload,
+  runSnapshotBuild
+} from '../scripts/build-snapshots.mjs';
 
 test('classification, deduplication, and escaping', () => {
   assert.equal(classifyFeature({ amenity: 'waste_basket' }), 'trash');
@@ -1188,7 +1209,7 @@ test('formatOverpassBackoffMessage reports retry reason and rounded seconds', ()
   assert.equal(formatOverpassBackoffMessage(null, 2500), 'Overpass fetch failed. Retrying in 3s.');
 });
 
-test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tiles, Photon, Overpass, and other cross-origin requests', async () => {
+test('service-worker caches only app shell (tcnm-shell-v8) and bypasses OSM tiles, Photon, Overpass, and other cross-origin requests', async () => {
   const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
 
   function createSwHarness({
@@ -1331,19 +1352,19 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
   assert.equal(bypass.stats.fetchCalls, 0);
   assert.equal(bypass.store.size, 0);
 
-  // (b) Activate cleans legacy shell and runtime caches while keeping tcnm-shell-v7.
+  // (b) Activate cleans legacy shell and runtime caches while keeping tcnm-shell-v8.
   const cleanup = createSwHarness({
     initialCaches: {
       'tcnm-shell-v6': { 'https://example.test/index.html': new Response('old') },
       'tcnm-runtime-v3': { 'https://tile.openstreetmap.org/14/1/1.png': new Response('tile') },
-      'tcnm-shell-v7': { 'https://example.test/index.html': new Response('new') }
+      'tcnm-shell-v8': { 'https://example.test/index.html': new Response('new') }
     }
   });
   await cleanup.activate();
   assert.deepEqual(cleanup.stats.deletedCaches.sort(), ['tcnm-runtime-v3', 'tcnm-shell-v6']);
-  assert.equal(cleanup.store.has('tcnm-shell-v7'), true);
+  assert.equal(cleanup.store.has('tcnm-shell-v8'), true);
 
-  // (c) Shell assets cache in tcnm-shell-v7 and fall back to Cache Storage or 503 Offline when disconnected.
+  // (c) Shell assets cache in tcnm-shell-v8 and fall back to Cache Storage or 503 Offline when disconnected.
   const shell = createSwHarness();
   shell.setFetch(async (reqOrUrl) => {
     const u = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
@@ -1352,12 +1373,12 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
   const htmlResp = await shell.dispatch('https://example.test/index.html', { mode: 'navigate' });
   assert.equal(htmlResp.status, 200);
   assert.equal(await htmlResp.text(), 'fresh:https://example.test/index.html');
-  assert.equal(shell.store.get('tcnm-shell-v7').has('https://example.test/index.html'), true);
+  assert.equal(shell.store.get('tcnm-shell-v8').has('https://example.test/index.html'), true);
 
   const mlUrl = 'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js';
   const mlResp = await shell.dispatch(mlUrl);
   assert.equal(mlResp.status, 200);
-  assert.equal(shell.store.get('tcnm-shell-v7').has(mlUrl), true);
+  assert.equal(shell.store.get('tcnm-shell-v8').has(mlUrl), true);
 
   // Second request for pinned MapLibre asset serves from shell cache without fetching.
   const fetchesBefore = shell.stats.fetchCalls;
@@ -1454,9 +1475,663 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
   okInstall.setFetch(async (url) => new Response(`body:${url}`, { status: 200 }));
   await okInstall.install();
   assert.equal(okInstall.stats.skipWaitingCalls, 1);
-  const okShellCache = okInstall.store.get('tcnm-shell-v7');
+  const okShellCache = okInstall.store.get('tcnm-shell-v8');
   assert.equal(okShellCache.has('./index.html'), true);
   assert.equal(okShellCache.has('./main.js'), true);
   assert.equal(okShellCache.has(mlUrl), true);
   assert.equal(okShellCache.size, 11);
+
+  // (h) Same-origin data/snapshots/* requests pass through network-first without polluting tcnm-shell-v8.
+  const snapSw = createSwHarness();
+  let snapSeq = 0;
+  snapSw.setFetch(async (reqOrUrl) => {
+    snapSeq += 1;
+    const u = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
+    return new Response(`snap:${snapSeq}:${u}`, { status: 200 });
+  });
+  const idxUrl = 'https://example.test/data/snapshots/index.json';
+  const bosUrl = 'https://example.test/data/snapshots/boston.json';
+  const r1 = await snapSw.dispatch(idxUrl);
+  const r2 = await snapSw.dispatch(bosUrl);
+  const r3 = await snapSw.dispatch(bosUrl);
+  assert.equal(r1.status, 200);
+  assert.equal(await r1.text(), `snap:1:${idxUrl}`);
+  assert.equal(await r2.text(), `snap:2:${bosUrl}`);
+  assert.equal(await r3.text(), `snap:3:${bosUrl}`);
+  assert.equal(snapSw.store.size, 0);
+
+  snapSw.setFetch(async () => { throw new TypeError('Failed to fetch'); });
+  const offSnap = await snapSw.dispatch(bosUrl);
+  assert.equal(offSnap.status, 503);
+  assert.equal(snapSw.store.size, 0);
+});
+
+test('snapshot regions cover all 20 requested metros with valid bounding boxes', () => {
+  const expectedIds = [
+    'boston', 'nyc', 'los-angeles', 'san-francisco', 'silicon-valley',
+    'orlando', 'chicago', 'madison', 'austin', 'washington-dc',
+    'seattle', 'philadelphia', 'miami', 'san-diego', 'denver',
+    'atlanta', 'portland', 'las-vegas', 'new-orleans', 'honolulu'
+  ];
+  assert.equal(SNAPSHOT_REGIONS.length, 20);
+  assert.deepEqual(SNAPSHOT_REGIONS.map((r) => r.id), expectedIds);
+  for (const r of SNAPSHOT_REGIONS) {
+    assert.ok(r.name && r.name.length > 0);
+    assert.equal(r.bbox.length, 4);
+    const [w, s, e, n] = r.bbox;
+    assert.ok(w < e && s < n, `invalid bbox for ${r.id}`);
+    assert.ok(w >= -180 && e <= 180 && s >= -85 && n <= 85, `out-of-range bbox for ${r.id}`);
+  }
+  const boston = SNAPSHOT_REGIONS.find((r) => r.id === 'boston');
+  const [bw, bs, be, bn] = boston.bbox;
+  const mustCover = [
+    ['Newton', -71.2092, 42.3370],
+    ['Brookline', -71.1212, 42.3318],
+    ['Cambridge', -71.1097, 42.3736],
+    ['Somerville', -71.0995, 42.3876],
+    ['Boston', -71.0589, 42.3601],
+    ['Quincy', -71.0023, 42.2529]
+  ];
+  for (const [label, lon, lat] of mustCover) {
+    assert.ok(lon >= bw && lon <= be && lat >= bs && lat <= bn, `${label} must lie inside boston bbox`);
+  }
+});
+
+test('build-snapshots chunks bboxes, dedupes, serializes compactly, skips unchanged rewrites, and preserves failures', async () => {
+  const tiles = chunkBBox([-71.27, 42.21, -70.95, 42.44], 0.13);
+  assert.equal(tiles.length, 6);
+  const minW = Math.min(...tiles.map((t) => t[0]));
+  const maxE = Math.max(...tiles.map((t) => t[2]));
+  const minS = Math.min(...tiles.map((t) => t[1]));
+  const maxN = Math.max(...tiles.map((t) => t[3]));
+  assert.equal(minW, -71.27);
+  assert.equal(maxE, -70.95);
+  assert.equal(minS, 42.21);
+  assert.equal(maxN, 42.44);
+
+  // Compact serialization: rounds coords to 6 decimals, strips internal/source keys, omits empty props.
+  assert.deepEqual(
+    serializeSnapshotItem({ type: 'node', id: 42, lon: -71.05712349, lat: 42.36019876, tags: {} }),
+    [42, -71.057123, 42.360199, 'other']
+  );
+  assert.deepEqual(
+    serializeSnapshotItem({
+      type: 'node',
+      id: 7,
+      lon: -71.05,
+      lat: 42.36,
+      tags: { amenity: 'recycling', 'recycling:cans': 'yes', ignored_tag: 'x', name: 'Corner Bin', source: 'OSM' }
+    }),
+    [7, -71.05, 42.36, 'recycling', { amenity: 'recycling', name: 'Corner Bin', 'recycling:cans': 'yes' }]
+  );
+  assert.equal(serializeSnapshotItem({ type: 'way', id: 1, lon: -71.05, lat: 42.36, tags: { amenity: 'waste_basket' } }), null);
+
+  // Deterministic ID sort + deduplication.
+  const normalized = normalizeSnapshotItems([
+    { type: 'node', id: 20, lon: -71.05, lat: 42.36, tags: { amenity: 'waste_basket' } },
+    { type: 'node', id: 5, lon: -71.06, lat: 42.35, tags: { vending: 'excrement_bags' } },
+    { type: 'node', id: 20, lon: -71.05, lat: 42.36, tags: { amenity: 'waste_basket', name: 'Updated' } }
+  ]);
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0][0], 5);
+  assert.equal(normalized[0][3], 'bag');
+  assert.equal(normalized[1][0], 20);
+  assert.equal(normalized[1][4].name, 'Updated');
+
+  // Verify temp-dir build, adaptive 504 subdivision, unchanged skip, and failure preservation.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcnm-snap-test-'));
+  try {
+    const regions = [
+      { id: 'alpha', name: 'Alpha', bbox: [-71.10, 42.30, -71.00, 42.40] },
+      { id: 'beta', name: 'Beta', bbox: [-72.10, 42.30, -72.00, 42.40] }
+    ];
+    let nowMs = Date.parse('2026-12-01T06:00:00.000Z');
+    const quietLogger = { log: () => {}, warn: () => {} };
+
+    let subdividedOnce = false;
+    const okFetch = async (url, init) => {
+      const queryStr = new URLSearchParams(init.body).get('data') || '';
+      if (queryStr.includes('bbox:42.3,-71.1,42.4,-71]') && !subdividedOnce) {
+        subdividedOnce = true;
+        return new Response('timeout', { status: 504 });
+      }
+      if (queryStr.includes('-71.')) {
+        return new Response(JSON.stringify({
+          elements: [
+            { type: 'node', id: 100, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } },
+            { type: 'node', id: 50, lon: -71.04, lat: 42.34, tags: { amenity: 'recycling' } }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        elements: [{ type: 'node', id: 200, lon: -72.05, lat: 42.35, tags: { amenity: 'waste_disposal' } }]
+      }), { status: 200 });
+    };
+
+    const run1 = await runSnapshotBuild({
+      regions,
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: okFetch,
+      tileSizeDeg: 0.13,
+      minTileSizeDeg: 0.03,
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => nowMs,
+      logger: quietLogger
+    });
+    assert.equal(run1.succeeded, 2);
+    assert.equal(run1.failed, 0);
+    assert.equal(run1.anyChanged, true);
+    assert.equal(run1.indexChanged, true);
+    assert.equal(subdividedOnce, true);
+
+    const alphaPath = path.join(tmpDir, 'alpha.json');
+    const alphaData1 = JSON.parse(fs.readFileSync(alphaPath, 'utf8'));
+    assert.equal(alphaData1.version, 1);
+    assert.equal(alphaData1.count, 2);
+    assert.deepEqual(alphaData1.items.map((x) => x[0]), [50, 100]);
+    const index1 = JSON.parse(fs.readFileSync(path.join(tmpDir, 'index.json'), 'utf8'));
+    assert.equal(index1.regions.length, 2);
+    const origAlphaStat = fs.statSync(alphaPath).mtimeMs;
+
+    // Re-running with identical items at a later time skips rewriting alpha.json and keeps updatedAt unchanged.
+    nowMs = Date.parse('2027-01-01T06:00:00.000Z');
+    const run2 = await runSnapshotBuild({
+      regions,
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async (_url, init) => {
+        const bodyStr = init.body.toString();
+        if (bodyStr.includes('-71.')) {
+          return new Response(JSON.stringify({
+            elements: [
+              { type: 'node', id: 50, lon: -71.04, lat: 42.34, tags: { amenity: 'recycling' } },
+              { type: 'node', id: 100, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } }
+            ]
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          elements: [{ type: 'node', id: 200, lon: -72.05, lat: 42.35, tags: { amenity: 'waste_disposal' } }]
+        }), { status: 200 });
+      },
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => nowMs,
+      logger: quietLogger
+    });
+    assert.equal(run2.succeeded, 2);
+    assert.equal(run2.anyChanged, false);
+    assert.equal(run2.indexChanged, false);
+    assert.equal(JSON.parse(fs.readFileSync(alphaPath, 'utf8')).generatedAt, '2026-12-01T06:00:00.000Z');
+    assert.equal(fs.statSync(alphaPath).mtimeMs, origAlphaStat);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmpDir, 'index.json'), 'utf8')).updatedAt, '2026-12-01T06:00:00.000Z');
+
+    // Upstream failure on beta preserves previous beta.json and manifest entry while updating alpha.
+    nowMs = Date.parse('2027-02-01T06:00:00.000Z');
+    const run3 = await runSnapshotBuild({
+      regions,
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async (_url, init) => {
+        if (init.body.toString().includes('-72.')) {
+          return new Response('unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          elements: [{ type: 'node', id: 300, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } }]
+        }), { status: 200 });
+      },
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => nowMs,
+      logger: quietLogger
+    });
+    assert.equal(run3.succeeded, 1);
+    assert.equal(run3.failed, 1);
+    const betaAfter = JSON.parse(fs.readFileSync(path.join(tmpDir, 'beta.json'), 'utf8'));
+    assert.equal(betaAfter.count, 1);
+    assert.equal(betaAfter.items[0][0], 200);
+    const indexAfter = JSON.parse(fs.readFileSync(path.join(tmpDir, 'index.json'), 'utf8'));
+    assert.equal(indexAfter.regions.length, 2);
+    assert.equal(indexAfter.regions.find((r) => r.id === 'beta').count, 1);
+    assert.equal(indexAfter.regions.find((r) => r.id === 'alpha').count, 1);
+    assert.equal(indexAfter.regions.find((r) => r.id === 'alpha').generatedAt, '2027-02-01T06:00:00.000Z');
+
+    // Total failure still preserves existing files and reports succeeded === 0.
+    const run4 = await runSnapshotBuild({
+      regions: [regions[1]],
+      regionSlug: 'beta',
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async () => new Response('down', { status: 503 }),
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => nowMs,
+      logger: quietLogger
+    });
+    assert.equal(run4.succeeded, 0);
+    assert.equal(run4.failed, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmpDir, 'beta.json'), 'utf8')).count, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('client snapshot manifest, containment skip, expansion parity, and live-only cache filter', () => {
+  const manifest = parseSnapshotManifest({
+    version: 1,
+    updatedAt: '2026-12-01T06:00:00.000Z',
+    regions: [
+      { id: 'boston', name: 'Greater Boston', bbox: [-71.27, 42.21, -70.95, 42.44], file: 'boston.json', count: 120 },
+      { id: 'empty', name: 'Empty Metro', bbox: [-75, 40, -74, 41], file: 'empty.json', count: 0 },
+      { id: 'evil', name: 'Traversal', bbox: [-75, 40, -74, 41], file: '../secret.json', count: 10 },
+      { id: 'ext', name: 'External', bbox: [-75, 40, -74, 41], file: 'https://evil.test/a.json', count: 10 },
+      { id: 'badbox', name: 'BadBox', bbox: [-70, 42, -71, 43], file: 'bad.json', count: 10 }
+    ]
+  });
+  assert.equal(manifest.regions.length, 1);
+  assert.equal(manifest.regions[0].id, 'boston');
+  assert.equal(manifest.regions[0].file, './data/snapshots/boston.json');
+
+  // Empty-manifest fixture returns zero active regions cleanly.
+  assert.deepEqual(
+    parseSnapshotManifest({ version: 1, updatedAt: null, regions: [] }),
+    { version: 1, updatedAt: null, regions: [] }
+  );
+
+  // Committed data/snapshots/index.json must stay schema-valid whether empty or populated.
+  const committedIndex = JSON.parse(fs.readFileSync(new URL('../data/snapshots/index.json', import.meta.url), 'utf8'));
+  assert.equal(committedIndex.version, 1);
+  assert.ok(committedIndex.updatedAt === null || typeof committedIndex.updatedAt === 'string');
+  assert.equal(Array.isArray(committedIndex.regions), true);
+  const parsedCommitted = parseSnapshotManifest(committedIndex);
+  const expectedActive = committedIndex.regions.filter((r) => r && Number(r.count) > 0).length;
+  assert.equal(parsedCommitted.regions.length, expectedActive);
+  for (const r of parsedCommitted.regions) {
+    assert.ok(r.id && r.name && r.file.startsWith('./data/snapshots/') && r.count > 0);
+    assert.ok(r.bbox[0] < r.bbox[2] && r.bbox[1] < r.bbox[3]);
+    assert.ok(r.generatedAt === null || typeof r.generatedAt === 'string');
+  }
+
+  // Intersection & strict containment.
+  const boston = manifest.regions[0];
+  assert.equal(findIntersectingSnapshotRegions(manifest.regions, [-71.08, 42.34, -71.04, 42.38]).length, 1);
+  assert.equal(findIntersectingSnapshotRegions(manifest.regions, [-71.30, 42.34, -71.26, 42.38]).length, 1);
+  assert.equal(findIntersectingSnapshotRegions(manifest.regions, [-74.10, 40.70, -73.90, 40.80]).length, 0);
+
+  const insideCell = { id: 'in', bbox: [-71.12, 42.32, -71.08, 42.36] };
+  const edgeCell = { id: 'edge', bbox: [-70.96, 42.32, -70.92, 42.36] };
+  const outsideCell = { id: 'out', bbox: [-74.04, 40.72, -74.00, 40.76] };
+  assert.equal(isBBoxCoveredByRegions(insideCell.bbox, manifest.regions), true);
+  assert.equal(isBBoxCoveredByRegions(edgeCell.bbox, manifest.regions), false);
+  assert.equal(isBBoxCoveredByRegions(outsideCell.bbox, manifest.regions), false);
+
+  const state = createQueueState();
+  assert.equal(shouldSkipCellEntry(state, insideCell, { force: true, coveringRegions: manifest.regions }), true);
+  assert.equal(shouldSkipCellEntry(state, edgeCell, { force: true, coveringRegions: manifest.regions }), false);
+  assert.equal(shouldSkipCellEntry(state, outsideCell, { force: false, coveringRegions: manifest.regions }), false);
+
+  // Build -> expand parity and compaction preserves __source / __snapshot.
+  const compact = serializeSnapshotItem({
+    type: 'node',
+    id: 999,
+    lon: -71.057,
+    lat: 42.3601,
+    tags: { amenity: 'recycling', 'recycling:paper': 'yes', name: 'Copley Bin' }
+  });
+  const expanded = expandSnapshotPayload({ version: 1, items: [compact, [1000, -71.05, 42.35, 'trash'], ['bad']] }, 'boston');
+  assert.equal(expanded.length, 2);
+  assert.equal(isSnapshotFeature(expanded[0]), true);
+  assert.equal(expanded[0].properties['@id'], 'node/999');
+  assert.equal(expanded[0].properties.__class, 'recycling');
+  assert.equal(expanded[0].properties.__snapshot, 'boston');
+  assert.equal(expanded[0].properties.name, 'Copley Bin');
+  assert.equal(expanded[1].properties.__class, 'trash');
+  assert.equal(expandSnapshotPayload({ version: 2, items: [] }, 'boston'), null);
+  assert.equal(expandSnapshotItem([1, 200, 42, 'trash'], 'boston'), null);
+
+  const reCompacted = compactFeature(expanded[0]);
+  assert.equal(isSnapshotFeature(reCompacted), true);
+  assert.equal(reCompacted.properties.__snapshot, 'boston');
+
+  // saveCache helper excludes snapshot features while keeping live features.
+  const liveFeature = {
+    type: 'Feature',
+    properties: { '@id': 'node/1', __class: 'trash', __cell: 'out:1' },
+    geometry: { type: 'Point', coordinates: [-74.0, 40.7] }
+  };
+  const liveOnly = filterLiveFeaturesForCache([expanded[0], liveFeature, expanded[1]]);
+  assert.equal(liveOnly.length, 1);
+  assert.equal(liveOnly[0].properties['@id'], 'node/1');
+});
+
+test('build-snapshots rejects HTTP 200 Overpass runtime-error remarks and preserves existing files', async () => {
+  // Missing elements array fails validation.
+  assert.throws(
+    () => validateOverpassPayload({ remark: 'no array' }, 'https://overpass-1.example/api'),
+    (err) => err.isInvalidPayload === true
+  );
+  // Timeout and out-of-memory remarks classify as timeout/subdivision-eligible.
+  assert.throws(
+    () => validateOverpassPayload({ elements: [], remark: 'runtime error: Query timed out in "query" after 25 seconds.' }, 'https://overpass-1.example/api'),
+    (err) => err.isInvalidPayload === true && err.isRuntimeRemark === true && err.timedOut === true && err.status === 504
+  );
+  assert.throws(
+    () => validateOverpassPayload({ elements: [], remark: 'runtime error: Query run out of memory.' }, 'https://overpass-1.example/api'),
+    (err) => err.isInvalidPayload === true && err.timedOut === true && err.status === 504
+  );
+  // Quota remarks classify as 429 without requesting subdivision.
+  assert.throws(
+    () => validateOverpassPayload({ elements: [], remark: 'runtime error: quota exceeded' }, 'https://overpass-1.example/api'),
+    (err) => err.isInvalidPayload === true && err.status === 429 && !err.timedOut
+  );
+  // Clean payload succeeds.
+  assert.deepEqual(validateOverpassPayload({ elements: [{ type: 'node', id: 1, lon: -71, lat: 42 }] }), [
+    { type: 'node', id: 1, lon: -71, lat: 42 }
+  ]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcnm-snap-remark-'));
+  try {
+    const region = { id: 'alpha', name: 'Alpha', bbox: [-71.10, 42.30, -71.00, 42.40] };
+    const quietLogger = { log: () => {}, warn: () => {} };
+    const seed = await runSnapshotBuild({
+      regions: [region],
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async () => new Response(JSON.stringify({
+        elements: [{ type: 'node', id: 10, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } }]
+      }), { status: 200 }),
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => Date.parse('2026-12-01T06:00:00.000Z'),
+      logger: quietLogger
+    });
+    assert.equal(seed.succeeded, 1);
+
+    // HTTP 200 timeout remark triggers quadrant subdivision and recovers cleanly when sub-tiles succeed.
+    let subdivided = false;
+    const recover = await runSnapshotBuild({
+      regions: [region],
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async (_url, init) => {
+        const queryStr = new URLSearchParams(init.body).get('data') || '';
+        if (queryStr.includes('bbox:42.3,-71.1,42.4,-71]') && !subdivided) {
+          subdivided = true;
+          return new Response(JSON.stringify({
+            elements: [],
+            remark: 'runtime error: Query timed out in "query" at line 1 after 25 seconds.'
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          elements: [{ type: 'node', id: 10, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } }]
+        }), { status: 200 });
+      },
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => Date.parse('2027-01-01T06:00:00.000Z'),
+      logger: quietLogger
+    });
+    assert.equal(subdivided, true);
+    assert.equal(recover.succeeded, 1);
+    assert.equal(recover.failed, 0);
+
+    // Persistent HTTP 200 runtime error remark fails the region and preserves the previous snapshot file.
+    const failed = await runSnapshotBuild({
+      regions: [region],
+      outDir: tmpDir,
+      endpoints: ['https://overpass-1.example/api'],
+      fetchImpl: async () => new Response(JSON.stringify({
+        elements: [],
+        remark: 'runtime error: Query run out of memory.'
+      }), { status: 200 }),
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      nowFn: () => Date.parse('2027-02-01T06:00:00.000Z'),
+      logger: quietLogger
+    });
+    assert.equal(failed.succeeded, 0);
+    assert.equal(failed.failed, 1);
+    const preserved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'alpha.json'), 'utf8'));
+    assert.equal(preserved.count, 1);
+    assert.equal(preserved.items[0][0], 10);
+    assert.equal(preserved.generatedAt, '2026-12-01T06:00:00.000Z');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mergeSnapshotFeatures upgrades 100%-overlapping live features to snapshot ownership', () => {
+  const existingLive = [
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/1001', __class: 'trash', __cell: '-1777:1059', amenity: 'waste_basket', operator: 'City DPW' },
+      geometry: { type: 'Point', coordinates: [-71.057, 42.3601] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/1002', __class: 'recycling', __cell: '-1777:1059', amenity: 'recycling' },
+      geometry: { type: 'Point', coordinates: [-71.062, 42.3555] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/1003', __class: 'trash', __cell: '', amenity: 'waste_basket' },
+      geometry: { type: 'Point', coordinates: [-71.065, 42.356] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/9001', __class: 'trash', __cell: '-1800:1060', amenity: 'waste_basket' },
+      geometry: { type: 'Point', coordinates: [-72.0, 42.4] }
+    }
+  ];
+  const incomingSnap = expandSnapshotPayload({
+    version: 1,
+    items: [
+      [1001, -71.057, 42.3601, 'trash', { amenity: 'waste_basket', name: 'City Hall Bin' }],
+      [1002, -71.062, 42.3555, 'recycling', { amenity: 'recycling', 'recycling:cans': 'yes' }],
+      [1003, -71.065, 42.356, 'trash', { amenity: 'waste_basket' }],
+      [1004, -71.068, 42.357, 'trash', { amenity: 'waste_basket' }]
+    ]
+  }, 'boston');
+
+  const res = mergeSnapshotFeatures(existingLive, incomingSnap);
+  assert.equal(res.added, 1);
+  assert.equal(res.upgraded, 3);
+  assert.deepEqual([...res.invalidatedCells], ['-1777:1059']);
+  assert.equal(res.merged.length, 5);
+  for (const id of ['node/1001', 'node/1002', 'node/1003', 'node/1004']) {
+    const f = res.merged.find((item) => item.properties['@id'] === id);
+    assert.equal(isSnapshotFeature(f), true);
+    assert.equal(f.properties.__snapshot, 'boston');
+    assert.equal(f.properties.__cell, undefined);
+  }
+  const f1 = res.merged.find((f) => f.properties['@id'] === 'node/1001');
+  assert.equal(f1.properties.name, 'City Hall Bin');
+  assert.equal(f1.properties.operator, 'City DPW');
+
+  // Unrelated live feature stays live; deleting invalidatedCells leaves zero orphaned markers.
+  const completedCells = new Map([
+    ['-1777:1059', 1000],
+    ['-1800:1060', 2000]
+  ]);
+  for (const cellId of res.invalidatedCells) completedCells.delete(cellId);
+  assert.deepEqual([...completedCells.keys()], ['-1800:1060']);
+  const liveOnly = filterLiveFeaturesForCache(res.merged);
+  assert.deepEqual(liveOnly.map((f) => f.properties['@id']), ['node/9001']);
+  assert.equal(liveOnly.every((f) => completedCells.has(f.properties.__cell)), true);
+
+  // Upgraded features survive clearCachedData() retention filter.
+  assert.equal(res.merged.filter(isSnapshotFeature).length, 4);
+
+  // Brand-new snapshot features produce empty invalidatedCells.
+  const brandNew = mergeSnapshotFeatures([], incomingSnap.slice(0, 1));
+  assert.equal(brandNew.added, 1);
+  assert.equal(brandNew.upgraded, 0);
+  assert.equal(brandNew.invalidatedCells.size, 0);
+
+  // Re-merging identical snapshot features reports added === 0, upgraded === 0, and empty invalidatedCells.
+  const repeat = mergeSnapshotFeatures(res.merged, incomingSnap);
+  assert.equal(repeat.added, 0);
+  assert.equal(repeat.upgraded, 0);
+  assert.equal(repeat.invalidatedCells.size, 0);
+});
+
+test('hasSnapshotOverlap and filterPersistedCompletedCells keep snapshot-overlapping edge cells session-only', () => {
+  const bostonRegion = { id: 'boston', bbox: [-71.27, 42.21, -70.95, 42.44] };
+  const snapBin = expandSnapshotPayload({
+    version: 1,
+    items: [[2001, -70.955, 42.34, 'trash', { amenity: 'waste_basket', name: 'Harbor Edge Bin' }]]
+  }, 'boston')[0];
+  const liveOutsideBin = {
+    type: 'Feature',
+    properties: { '@id': 'node/2002', __class: 'trash', __cell: '-1774:1058', amenity: 'waste_basket' },
+    geometry: { type: 'Point', coordinates: [-70.93, 42.34] }
+  };
+  const liveSameIdAsSnap = {
+    type: 'Feature',
+    properties: { '@id': 'node/2001', __class: 'trash', amenity: 'waste_basket' },
+    geometry: { type: 'Point', coordinates: [-70.955, 42.34] }
+  };
+  const edgeBBox = [-70.96, 42.32, -70.92, 42.36];
+  const farBBox = [-72.04, 42.32, -72.00, 42.36];
+
+  // Full overlap (added === 0): matches snapshot feature ID even without loaded region bbox.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveSameIdAsSnap], farBBox, []), true);
+  // Partial overlap (added > 0): incoming contains both snapshot ID and a new outside live ID.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveSameIdAsSnap, liveOutsideBin], edgeBBox, [bostonRegion]), true);
+  // BBox overlap alone (e.g., empty edge response intersecting a loaded snapshot region).
+  assert.equal(hasSnapshotOverlap([], [], edgeBBox, [bostonRegion]), true);
+  // Completely outside live cell with no matching snapshot IDs stays persistable.
+  assert.equal(hasSnapshotOverlap([snapBin], [liveOutsideBin], farBBox, [bostonRegion]), false);
+
+  // filterPersistedCompletedCells omits session-only edge cells while preserving unrelated live cells.
+  const completed = new Map([
+    ['-1774:1058', 1000],
+    ['-1800:1060', 2000]
+  ]);
+  const sessionOnly = new Set(['-1774:1058']);
+  assert.deepEqual(filterPersistedCompletedCells(completed, sessionOnly), { '-1800:1060': 2000 });
+  // In-memory COMPLETED_CELLS stays unchanged so the active session does not refetch the edge cell.
+  assert.equal(completed.has('-1774:1058'), true);
+});
+
+test('mergeDedup preserves snapshot ownership when a live batch partially overlaps', () => {
+  const existingSnapshot = expandSnapshotPayload({
+    version: 1,
+    items: [[2001, -70.955, 42.34, 'trash', { amenity: 'waste_basket', name: 'Harbor Edge Bin', note: 'By pier' }]]
+  }, 'boston');
+  const incomingLive = [
+    {
+      type: 'Feature',
+      properties: {
+        '@id': 'node/2001',
+        __class: 'trash',
+        __cell: '-1774:1058',
+        __snapshot: 'other',
+        amenity: 'waste_basket',
+        name: 'Updated Harbor Bin'
+      },
+      geometry: { type: 'Point', coordinates: [-70.955, 42.34] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/2002', __class: 'recycling', __cell: '-1774:1058', amenity: 'recycling' },
+      geometry: { type: 'Point', coordinates: [-70.93, 42.34] }
+    }
+  ];
+
+  const res = mergeDedup(existingSnapshot, incomingLive);
+  assert.equal(res.added, 1);
+  assert.equal(res.merged.length, 2);
+
+  const snapMerged = res.merged.find((f) => f.properties['@id'] === 'node/2001');
+  const liveAdded = res.merged.find((f) => f.properties['@id'] === 'node/2002');
+
+  assert.equal(isSnapshotFeature(snapMerged), true);
+  assert.equal(snapMerged.properties.__snapshot, 'boston');
+  assert.equal(snapMerged.properties.__cell, undefined);
+  assert.equal(snapMerged.properties.name, 'Updated Harbor Bin');
+  assert.equal(snapMerged.properties.note, 'By pier');
+
+  assert.equal(isSnapshotFeature(liveAdded), false);
+  assert.equal(liveAdded.properties.__cell, '-1774:1058');
+
+  // Cache clear keeps only snapshot-backed bins; localStorage save excludes snapshot-backed bins.
+  assert.deepEqual(res.merged.filter(isSnapshotFeature).map((f) => f.properties['@id']), ['node/2001']);
+  assert.deepEqual(filterLiveFeaturesForCache(res.merged).map((f) => f.properties['@id']), ['node/2002']);
+
+  // Also preserves snapshot ownership when incoming feature has no __snapshot and prev snapshot had none.
+  const bareSnap = {
+    type: 'Feature',
+    properties: { '@id': 'node/3001', __class: 'trash', __source: 'snapshot' },
+    geometry: { type: 'Point', coordinates: [-71.0, 42.3] }
+  };
+  const bareLive = {
+    type: 'Feature',
+    properties: { '@id': 'node/3001', __class: 'trash', __cell: 'c1', __snapshot: 'stray' },
+    geometry: { type: 'Point', coordinates: [-71.0, 42.3] }
+  };
+  const bareRes = mergeDedup([bareSnap], [bareLive]);
+  assert.equal(bareRes.added, 0);
+  assert.equal(isSnapshotFeature(bareRes.merged[0]), true);
+  assert.equal(bareRes.merged[0].properties.__snapshot, undefined);
+  assert.equal(bareRes.merged[0].properties.__cell, undefined);
+});
+
+test('cancelCoveredCellsInQueue aborts covered active cell and signals resume for remaining uncovered cells', () => {
+  const bostonRegion = { id: 'boston', bbox: [-71.27, 42.21, -70.95, 42.44] };
+  const coveredActive = { id: '-1775:1058', bbox: [-71.00, 42.32, -70.96, 42.36] };
+  const coveredQueued = { id: '-1776:1058', bbox: [-71.04, 42.32, -71.00, 42.36] };
+  const uncoveredOutside = { id: '-1773:1058', bbox: [-70.92, 42.32, -70.88, 42.36] };
+
+  const state = createQueueState();
+  assert.equal(enqueueCellEntries(state, [coveredActive, uncoveredOutside, coveredQueued]), 3);
+  const first = state.queue.shift();
+  const c1 = new AbortController();
+  const tok1 = beginActiveCell(state, first, c1);
+
+  const res = cancelCoveredCellsInQueue(state, [bostonRegion]);
+  assert.deepEqual(res, { cancelledQueued: 1, abortedActive: true, shouldResume: true });
+  assert.equal(c1.signal.aborted, true);
+  assert.equal(tok1.aborted, true);
+  assert.equal(state.activeToken, null);
+  assert.equal(state.requestedCells.has(coveredActive.id), false);
+  assert.equal(state.requestedCells.has(coveredQueued.id), false);
+  assert.equal(state.requestedCells.has(uncoveredOutside.id), true);
+  assert.deepEqual(state.queue.map((c) => c.id), [uncoveredOutside.id]);
+
+  // Simulate immediate queue restart on uncoveredOutside; late settle of aborted tok1 must not interfere.
+  const c2 = new AbortController();
+  const tok2 = beginActiveCell(state, state.queue.shift(), c2);
+  assert.equal(settleActiveCell(state, tok1), false);
+  assert.equal(state.activeToken, tok2);
+  assert.equal(state.requestedCells.has(uncoveredOutside.id), true);
+  assert.equal(c2.signal.aborted, false);
+  assert.equal(settleActiveCell(state, tok2), true);
+  assert.equal(state.activeToken, null);
+
+  // Forced cells are preserved; cancelling when only covered cells exist yields shouldResume: false.
+  const forcedState = createQueueState();
+  enqueueCellEntries(forcedState, [coveredActive], { force: true });
+  const forcedTok = beginActiveCell(forcedState, forcedState.queue.shift(), new AbortController());
+  const forcedRes = cancelCoveredCellsInQueue(forcedState, [bostonRegion]);
+  assert.deepEqual(forcedRes, { cancelledQueued: 0, abortedActive: false, shouldResume: false });
+  assert.equal(forcedState.activeToken, forcedTok);
+
+  const allCoveredState = createQueueState();
+  enqueueCellEntries(allCoveredState, [coveredActive, coveredQueued], { force: false });
+  const c3 = new AbortController();
+  beginActiveCell(allCoveredState, allCoveredState.queue.shift(), c3);
+  const allRes = cancelCoveredCellsInQueue(allCoveredState, [bostonRegion]);
+  assert.deepEqual(allRes, { cancelledQueued: 1, abortedActive: true, shouldResume: false });
+  assert.equal(c3.signal.aborted, true);
+  assert.equal(allCoveredState.activeToken, null);
+  assert.equal(allCoveredState.queue.length, 0);
 });
