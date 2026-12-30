@@ -1,0 +1,53 @@
+name: Update Snapshots
+
+on:
+  schedule:
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Region slug to refresh (or "all")'
+        required: false
+        default: 'all'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-snapshots
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build regional snapshots
+        env:
+          SNAPSHOT_REGION: ${{ inputs.region || 'all' }}
+        run: |
+          if [ "$SNAPSHOT_REGION" = "all" ] || [ -z "$SNAPSHOT_REGION" ]; then
+            node scripts/build-snapshots.mjs --all
+          else
+            node scripts/build-snapshots.mjs --region "$SNAPSHOT_REGION"
+          fi
+      - name: Run checks and tests
+        run: |
+          npm run check
+          npm test
+      - name: Commit and push updated snapshots
+        run: |
+          if [ -z "$(git status --porcelain data/snapshots)" ]; then
+            echo "No snapshot changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/snapshots
+          git commit -m "Update regional bin snapshots"
+          git push

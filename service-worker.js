@@ -1,5 +1,5 @@
 /* global self, caches, fetch, Response */
-const CACHE_NAME = 'tcnm-shell-v7';
+const CACHE_NAME = 'tcnm-shell-v8';
 
 const APP_SHELL = [
   './',
@@ -20,6 +20,7 @@ const EXTERNAL_PRECACHE = [
 const EXTERNAL_PRECACHE_SET = new Set(EXTERNAL_PRECACHE);
 
 const NETWORK_FIRST_EXT = /\.(?:html|js|css|json)$/i;
+const SNAPSHOT_PATH_RE = /(?:^|\/)data\/snapshots\//;
 
 function offlineResponse() {
   return new Response('Offline', {
@@ -196,6 +197,22 @@ self.addEventListener('fetch', (event) => {
 
   // Same-origin app shell: network-first for code/markup, cache-first for static icons/assets.
   if (url.origin === self.location.origin) {
+    // Keep regional snapshot JSON out of the shell cache.
+    if (SNAPSHOT_PATH_RE.test(url.pathname)) {
+      event.respondWith((async () => {
+        if (request.signal && request.signal.aborted) {
+          throw makeAbortError();
+        }
+        try {
+          return await fetch(request);
+        } catch (err) {
+          if (isAbortError(err, request)) throw err;
+          return offlineResponse();
+        }
+      })());
+      return;
+    }
+
     const useNetworkFirst = request.mode === 'navigate' || NETWORK_FIRST_EXT.test(url.pathname);
     if (useNetworkFirst) {
       let deferredTask = null;
