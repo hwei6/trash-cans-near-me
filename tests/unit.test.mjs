@@ -1021,13 +1021,19 @@ test('formatOverpassBackoffMessage reports retry reason and rounded seconds', ()
 test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tiles, Photon, Overpass, and other cross-origin requests', async () => {
   const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
 
-  function createSwHarness({ cacheThrows = false, initialCaches = {} } = {}) {
+  function createSwHarness({
+    cacheThrows = false,
+    cachesMissing = false,
+    openError = null,
+    putError = null,
+    initialCaches = {}
+  } = {}) {
     const listeners = new Map();
     const store = new Map();
     for (const [k, v] of Object.entries(initialCaches)) {
       store.set(k, new Map(Object.entries(v)));
     }
-    const stats = { fetchCalls: 0, putCalls: 0, deletedCaches: [] };
+    const stats = { fetchCalls: 0, putCalls: 0, skipWaitingCalls: 0, deletedCaches: [] };
 
     function getCache(name) {
       if (!store.has(name)) store.set(name, new Map());
@@ -1038,6 +1044,7 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
           return map.get(typeof key === 'string' ? key : key.url);
         },
         async put(key, resp) {
+          if (putError) throw putError;
           if (cacheThrows) throw new Error('QuotaExceededError');
           stats.putCalls += 1;
           map.set(typeof key === 'string' ? key : key.url, resp);
@@ -1053,11 +1060,12 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
       self: {
         location: { origin: 'https://example.test' },
         addEventListener(type, fn) { listeners.set(type, fn); },
-        skipWaiting() {},
+        skipWaiting() { stats.skipWaitingCalls += 1; },
         clients: { claim() {} }
       },
-      caches: {
+      caches: cachesMissing ? undefined : {
         async open(name) {
+          if (openError) throw openError;
           if (cacheThrows) throw new Error('CacheStorage unavailable');
           return getCache(name);
         },
@@ -1091,8 +1099,15 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
       console
     };
     vm.runInNewContext(swSource, sandbox);
+    const onInstall = listeners.get('install');
     const onFetch = listeners.get('fetch');
     const onActivate = listeners.get('activate');
+
+    async function install() {
+      const waits = [];
+      onInstall({ waitUntil(p) { waits.push(p); } });
+      await Promise.all(waits);
+    }
 
     async function dispatch(url, { method = 'GET', mode = 'cors', signal = null } = {}) {
       let syncOpen = true;
@@ -1128,7 +1143,7 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
       await Promise.all(waits);
     }
 
-    return { store, stats, dispatch, activate, setFetch: (fn) => { fetchImpl = fn; } };
+    return { store, stats, install, dispatch, activate, setFetch: (fn) => { fetchImpl = fn; } };
   }
 
   // (a) OSM tiles, Photon, Overpass, and other cross-origin requests bypass SW completely (no respondWith, no SW fetch).
@@ -1218,4 +1233,60 @@ test('service-worker caches only app shell (tcnm-shell-v7) and bypasses OSM tile
   const pending = aborted.dispatch(mlUrl, { signal: liveCtrl.signal });
   setTimeout(() => liveCtrl.abort(), 10);
   await assert.rejects(() => pending, (err) => err.name === 'AbortError');
+
+  // (f) Install rejects and skips skipWaiting() on any APP_SHELL network failure or non-OK response.
+  const makeNamedError = (name, message = name) => {
+    const err = new Error(message);
+    err.name = name;
+    return err;
+  };
+
+  const netFailInstall = createSwHarness();
+  netFailInstall.setFetch(async (url) => {
+    if (url === './main.js') throw new TypeError('Failed to fetch');
+    return new Response('ok', { status: 200 });
+  });
+  await assert.rejects(() => netFailInstall.install(), /Failed to fetch/);
+  assert.equal(netFailInstall.stats.skipWaitingCalls, 0);
+
+  const http500Install = createSwHarness();
+  http500Install.setFetch(async (url) => new Response('err', { status: url === './styles.css' ? 500 : 200 }));
+  await assert.rejects(() => http500Install.install(), /App shell fetch failed \(500\): \.\/styles\.css/);
+  assert.equal(http500Install.stats.skipWaitingCalls, 0);
+
+  const http404Install = createSwHarness();
+  http404Install.setFetch(async (url) => new Response('missing', { status: url === './icons/icon-32.png' ? 404 : 200 }));
+  await assert.rejects(() => http404Install.install(), /App shell fetch failed \(404\): \.\/icons\/icon-32\.png/);
+  assert.equal(http404Install.stats.skipWaitingCalls, 0);
+
+  // (g) Storage-restriction errors after successful downloads still complete install and call skipWaiting().
+  for (const opts of [
+    { cachesMissing: true },
+    { openError: makeNamedError('SecurityError') },
+    { putError: makeNamedError('QuotaExceededError') },
+    { putError: makeNamedError('SecurityError') },
+    { putError: makeNamedError('InvalidStateError') }
+  ]) {
+    const restricted = createSwHarness(opts);
+    restricted.setFetch(async () => new Response('ok', { status: 200 }));
+    await restricted.install();
+    assert.equal(restricted.stats.skipWaitingCalls, 1, `expected install to finish for ${JSON.stringify(opts)}`);
+  }
+
+  // Unexpected non-storage write errors still reject install without calling skipWaiting().
+  const badWrite = createSwHarness({ putError: new Error('Unexpected cache failure') });
+  badWrite.setFetch(async () => new Response('ok', { status: 200 }));
+  await assert.rejects(() => badWrite.install(), /Unexpected cache failure/);
+  assert.equal(badWrite.stats.skipWaitingCalls, 0);
+
+  // Successful install stores all APP_SHELL assets + external MapLibre assets and calls skipWaiting().
+  const okInstall = createSwHarness();
+  okInstall.setFetch(async (url) => new Response(`body:${url}`, { status: 200 }));
+  await okInstall.install();
+  assert.equal(okInstall.stats.skipWaitingCalls, 1);
+  const okShellCache = okInstall.store.get('tcnm-shell-v7');
+  assert.equal(okShellCache.has('./index.html'), true);
+  assert.equal(okShellCache.has('./main.js'), true);
+  assert.equal(okShellCache.has(mlUrl), true);
+  assert.equal(okShellCache.size, 11);
 });

@@ -89,30 +89,72 @@ async function safeMatchIn(cacheName, key) {
   }
 }
 
-async function cacheExternalAsset(cache, url) {
+const STORAGE_RESTRICTION_ERRORS = new Set([
+  'QuotaExceededError',
+  'SecurityError',
+  'InvalidStateError'
+]);
+
+function isStorageRestrictionError(err) {
+  return Boolean(err && STORAGE_RESTRICTION_ERRORS.has(err.name));
+}
+
+async function openShellCacheForInstall() {
+  if (typeof caches === 'undefined' || typeof caches.open !== 'function') {
+    return null;
+  }
   try {
-    const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
-    if (isCacheableResponse(resp)) {
-      try {
-        await cache.put(url, resp.clone());
-      } catch {
-        // Ignore storage quota or restriction errors.
-      }
+    return await caches.open(CACHE_NAME);
+  } catch (err) {
+    if (isStorageRestrictionError(err)) return null;
+    throw err;
+  }
+}
+
+async function fetchAppShellEntries() {
+  return Promise.all(APP_SHELL.map(async (assetUrl) => {
+    const resp = await fetch(assetUrl);
+    if (!isCacheableResponse(resp)) {
+      throw new Error(`App shell fetch failed (${resp ? resp.status : 'no response'}): ${assetUrl}`);
     }
+    return [assetUrl, resp];
+  }));
+}
+
+async function writeAppShellEntries(cache, entries) {
+  for (const [assetUrl, resp] of entries) {
+    try {
+      await cache.put(assetUrl, resp);
+    } catch (err) {
+      if (isStorageRestrictionError(err)) return;
+      throw err;
+    }
+  }
+}
+
+async function cacheExternalAsset(cache, url) {
+  let resp;
+  try {
+    resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
   } catch {
     // Allow install to succeed even if the CDN is unreachable.
+    return;
+  }
+  if (!isCacheableResponse(resp)) return;
+  try {
+    await cache.put(url, resp.clone());
+  } catch (err) {
+    if (isStorageRestrictionError(err)) return;
+    throw err;
   }
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
-    const cache = await safeOpenCache(CACHE_NAME);
+    const shellEntries = await fetchAppShellEntries();
+    const cache = await openShellCacheForInstall();
     if (cache) {
-      try {
-        await cache.addAll(APP_SHELL);
-      } catch {
-        // Allow install to finish under restricted storage.
-      }
+      await writeAppShellEntries(cache, shellEntries);
       await Promise.all(EXTERNAL_PRECACHE.map((url) => cacheExternalAsset(cache, url)));
     }
     self.skipWaiting();
