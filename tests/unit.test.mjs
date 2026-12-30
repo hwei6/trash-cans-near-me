@@ -76,6 +76,11 @@ import {
 } from '../main.js';
 import { SNAPSHOT_REGIONS } from '../scripts/snapshot-regions.mjs';
 import {
+  SNAPSHOT_OVERPASS_ENDPOINTS,
+  SNAPSHOT_USER_AGENT,
+  resolveSnapshotEndpoints,
+  formatNetworkError,
+  fetchOverpassTile,
   chunkBBox,
   serializeSnapshotItem,
   normalizeSnapshotItems,
@@ -2134,4 +2139,149 @@ test('cancelCoveredCellsInQueue aborts covered active cell and signals resume fo
   assert.equal(c3.signal.aborted, true);
   assert.equal(allCoveredState.activeToken, null);
   assert.equal(allCoveredState.queue.length, 0);
+});
+
+test('build-snapshots sends headers, formats nested error causes, and falls back to maps.mail.ru', async () => {
+  // Browser endpoints stay unchanged while builder adds maps.mail.ru.
+  assert.equal(OVERPASS_ENDPOINTS.length, 2);
+  assert.equal(OVERPASS_ENDPOINTS.some((u) => u.includes('maps.mail.ru')), false);
+  assert.deepEqual(SNAPSHOT_OVERPASS_ENDPOINTS, [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+  ]);
+  assert.equal(
+    SNAPSHOT_USER_AGENT,
+    'trash-cans-near-me-snapshots/1.0 (+https://github.com/hwei6/trash-cans-near-me)'
+  );
+
+  assert.deepEqual(
+    resolveSnapshotEndpoints(' https://a.example/api , invalid , https://b.example/api '),
+    ['https://a.example/api', 'https://b.example/api']
+  );
+  assert.deepEqual(resolveSnapshotEndpoints(''), SNAPSHOT_OVERPASS_ENDPOINTS);
+  assert.deepEqual(resolveSnapshotEndpoints('ftp://not-http.example'), SNAPSHOT_OVERPASS_ENDPOINTS);
+
+  // Nested cause formatting covers host, status, timeout, cause code/message, and AggregateError items.
+  const resetErr = new TypeError('fetch failed', {
+    cause: { code: 'ECONNRESET', message: 'socket hang up' }
+  });
+  const resetMsg = formatNetworkError(resetErr, 'https://overpass-api.de/api/interpreter');
+  assert.ok(resetMsg.includes('overpass-api.de'));
+  assert.ok(resetMsg.includes('fetch failed'));
+  assert.ok(resetMsg.includes('cause=ECONNRESET'));
+  assert.ok(resetMsg.includes('causeMessage=socket hang up'));
+
+  const aggErr = new TypeError('fetch failed', {
+    cause: { errors: [{ code: 'ETIMEDOUT' }, { code: 'ECONNREFUSED' }, { message: 'no route' }, { code: 'IGNORED' }] }
+  });
+  const aggMsg = formatNetworkError(aggErr, 'https://overpass.private.coffee/api/interpreter');
+  assert.ok(aggMsg.includes('overpass.private.coffee'));
+  assert.ok(aggMsg.includes('nested=ETIMEDOUT,ECONNREFUSED,no route'));
+  assert.equal(aggMsg.includes('IGNORED'), false);
+
+  const httpTimeoutErr = new Error('Overpass timeout');
+  httpTimeoutErr.status = 504;
+  httpTimeoutErr.timedOut = true;
+  httpTimeoutErr.endpoint = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter';
+  assert.equal(
+    formatNetworkError(httpTimeoutErr),
+    'maps.mail.ru | HTTP 504 | timeout | Overpass timeout'
+  );
+
+  // Fallback across primary and secondary ECONNRESET to maps.mail.ru, checking headers and query timeout.
+  const seenCalls = [];
+  const warnLines = [];
+  const testLogger = { log: () => {}, warn: (line) => warnLines.push(String(line)) };
+  const mirrorState = createOverpassMirrorState(SNAPSHOT_OVERPASS_ENDPOINTS);
+  const elements = await fetchOverpassTile([-71.10, 42.30, -71.00, 42.40], {
+    mirrorState,
+    fetchImpl: async (url, init) => {
+      seenCalls.push({ url, headers: init.headers, data: new URLSearchParams(init.body).get('data') || '' });
+      if (url.includes('overpass-api.de') || url.includes('overpass.private.coffee')) {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      }
+      return new Response(JSON.stringify({
+        elements: [{ type: 'node', id: 77, lon: -71.05, lat: 42.35, tags: { amenity: 'waste_basket' } }]
+      }), { status: 200 });
+    },
+    maxRetries: 0,
+    sleepFn: async () => {},
+    logger: testLogger
+  });
+
+  assert.equal(elements.length, 1);
+  assert.equal(elements[0].id, 77);
+  assert.deepEqual(seenCalls.map((c) => c.url), SNAPSHOT_OVERPASS_ENDPOINTS);
+  for (const call of seenCalls) {
+    assert.equal(call.headers['User-Agent'], SNAPSHOT_USER_AGENT);
+    assert.equal(call.headers.Accept, 'application/json');
+    assert.ok(call.data.includes('[timeout:25]'));
+  }
+  assert.equal(warnLines.length, 2);
+  assert.ok(warnLines[0].includes('overpass-api.de'));
+  assert.ok(warnLines[0].includes('ECONNRESET'));
+  assert.ok(warnLines[1].includes('overpass.private.coffee'));
+  assert.ok(warnLines[1].includes('ECONNRESET'));
+
+  // Non-TypeError transient network errors (UND_ERR_CONNECT_TIMEOUT, ETIMEDOUT) also retry/fail over.
+  const transientCalls = [];
+  const transientState = createOverpassMirrorState(SNAPSHOT_OVERPASS_ENDPOINTS);
+  const transientElements = await fetchOverpassTile([-71.10, 42.30, -71.00, 42.40], {
+    mirrorState: transientState,
+    fetchImpl: async (url) => {
+      transientCalls.push(url);
+      if (url.includes('overpass-api.de')) {
+        throw new Error('connect failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+      }
+      if (url.includes('overpass.private.coffee')) {
+        throw new Error('socket closed', { cause: { code: 'ETIMEDOUT' } });
+      }
+      return new Response(JSON.stringify({ elements: [] }), { status: 200 });
+    },
+    maxRetries: 0,
+    sleepFn: async () => {},
+    logger: { log: () => {}, warn: () => {} }
+  });
+  assert.deepEqual(transientElements, []);
+  assert.deepEqual(transientCalls, SNAPSHOT_OVERPASS_ENDPOINTS);
+
+  // All mirrors failing preserves previous snapshot file and surfaces host + ECONNRESET in failures and logs.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcnm-snap-net-'));
+  try {
+    const region = { id: 'boston', name: 'Greater Boston', bbox: [-71.10, 42.30, -71.00, 42.40] };
+    const snapPath = path.join(tmpDir, 'boston.json');
+    const prev = {
+      version: 1,
+      id: 'boston',
+      name: 'Greater Boston',
+      bbox: region.bbox,
+      generatedAt: '2026-12-01T06:00:00.000Z',
+      count: 1,
+      items: [[10, -71.05, 42.35, 'trash']]
+    };
+    fs.writeFileSync(snapPath, `${JSON.stringify(prev)}\n`);
+
+    const buildWarns = [];
+    const buildRes = await runSnapshotBuild({
+      regions: [region],
+      outDir: tmpDir,
+      endpoints: SNAPSHOT_OVERPASS_ENDPOINTS,
+      fetchImpl: async () => {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      },
+      delayMs: 0,
+      maxRetries: 0,
+      sleepFn: async () => {},
+      logger: { log: () => {}, warn: (line) => buildWarns.push(String(line)) }
+    });
+    assert.equal(buildRes.succeeded, 0);
+    assert.equal(buildRes.failed, 1);
+    assert.ok(buildRes.failures[0].message.includes('maps.mail.ru'));
+    assert.ok(buildRes.failures[0].message.includes('ECONNRESET'));
+    assert.ok(buildWarns.some((line) => line.includes('boston: failed') && line.includes('ECONNRESET')));
+    assert.deepEqual(JSON.parse(fs.readFileSync(snapPath, 'utf8')), prev);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
