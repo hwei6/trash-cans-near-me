@@ -2020,3 +2020,66 @@ test('hasSnapshotOverlap and filterPersistedCompletedCells keep snapshot-overlap
   // In-memory COMPLETED_CELLS stays unchanged so the active session does not refetch the edge cell.
   assert.equal(completed.has('-1774:1058'), true);
 });
+
+test('mergeDedup preserves snapshot ownership when a live batch partially overlaps', () => {
+  const existingSnapshot = expandSnapshotPayload({
+    version: 1,
+    items: [[2001, -70.955, 42.34, 'trash', { amenity: 'waste_basket', name: 'Harbor Edge Bin', note: 'By pier' }]]
+  }, 'boston');
+  const incomingLive = [
+    {
+      type: 'Feature',
+      properties: {
+        '@id': 'node/2001',
+        __class: 'trash',
+        __cell: '-1774:1058',
+        __snapshot: 'other',
+        amenity: 'waste_basket',
+        name: 'Updated Harbor Bin'
+      },
+      geometry: { type: 'Point', coordinates: [-70.955, 42.34] }
+    },
+    {
+      type: 'Feature',
+      properties: { '@id': 'node/2002', __class: 'recycling', __cell: '-1774:1058', amenity: 'recycling' },
+      geometry: { type: 'Point', coordinates: [-70.93, 42.34] }
+    }
+  ];
+
+  const res = mergeDedup(existingSnapshot, incomingLive);
+  assert.equal(res.added, 1);
+  assert.equal(res.merged.length, 2);
+
+  const snapMerged = res.merged.find((f) => f.properties['@id'] === 'node/2001');
+  const liveAdded = res.merged.find((f) => f.properties['@id'] === 'node/2002');
+
+  assert.equal(isSnapshotFeature(snapMerged), true);
+  assert.equal(snapMerged.properties.__snapshot, 'boston');
+  assert.equal(snapMerged.properties.__cell, undefined);
+  assert.equal(snapMerged.properties.name, 'Updated Harbor Bin');
+  assert.equal(snapMerged.properties.note, 'By pier');
+
+  assert.equal(isSnapshotFeature(liveAdded), false);
+  assert.equal(liveAdded.properties.__cell, '-1774:1058');
+
+  // Cache clear keeps only snapshot-backed bins; localStorage save excludes snapshot-backed bins.
+  assert.deepEqual(res.merged.filter(isSnapshotFeature).map((f) => f.properties['@id']), ['node/2001']);
+  assert.deepEqual(filterLiveFeaturesForCache(res.merged).map((f) => f.properties['@id']), ['node/2002']);
+
+  // Also preserves snapshot ownership when incoming feature has no __snapshot and prev snapshot had none.
+  const bareSnap = {
+    type: 'Feature',
+    properties: { '@id': 'node/3001', __class: 'trash', __source: 'snapshot' },
+    geometry: { type: 'Point', coordinates: [-71.0, 42.3] }
+  };
+  const bareLive = {
+    type: 'Feature',
+    properties: { '@id': 'node/3001', __class: 'trash', __cell: 'c1', __snapshot: 'stray' },
+    geometry: { type: 'Point', coordinates: [-71.0, 42.3] }
+  };
+  const bareRes = mergeDedup([bareSnap], [bareLive]);
+  assert.equal(bareRes.added, 0);
+  assert.equal(isSnapshotFeature(bareRes.merged[0]), true);
+  assert.equal(bareRes.merged[0].properties.__snapshot, undefined);
+  assert.equal(bareRes.merged[0].properties.__cell, undefined);
+});

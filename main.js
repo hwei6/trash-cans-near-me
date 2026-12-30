@@ -438,7 +438,32 @@ export function mergeDedup(existing, incoming) {
   for (const f of incoming || []) {
     const key = featureKey(f);
     if (!key) continue;
-    if (!mergedMap.has(key)) added += 1;
+    const prev = mergedMap.get(key);
+    if (!prev) {
+      added += 1;
+      mergedMap.set(key, f);
+      continue;
+    }
+    if (isSnapshotFeature(prev) && !isSnapshotFeature(f)) {
+      const prevProps = prev.properties || {};
+      const nextProps = f.properties || {};
+      const mergedProps = compactProperties({
+        ...prevProps,
+        ...nextProps,
+        __source: 'snapshot'
+      });
+      if (prevProps.__snapshot !== undefined && prevProps.__snapshot !== null && prevProps.__snapshot !== '') {
+        mergedProps.__snapshot = prevProps.__snapshot;
+      } else {
+        delete mergedProps.__snapshot;
+      }
+      delete mergedProps.__cell;
+      mergedMap.set(key, {
+        ...f,
+        properties: mergedProps
+      });
+      continue;
+    }
     mergedMap.set(key, f);
   }
   return { merged: [...mergedMap.values()], added };
