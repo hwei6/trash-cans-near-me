@@ -28,6 +28,8 @@ const MIN_FETCH_ZOOM = 12;
 const MAX_CELLS_PER_BATCH = 4;
 const MAX_RAW_GRID_CELLS = 64;
 const FALLBACK_GRID_RADIUS_CELLS = 2;
+const FOLLOWUP_BATCH_DELAY_MS = 600;
+const MAX_FOLLOWUP_BATCHES_PER_VIEW = 6;
 const SUBBOX_PARENT_HOLD_MS = 60000;
 const SEARCH_CELL_RADIUS_DEG = 0.025;
 const MAX_GEOCODE_BOUNDS_SPAN_DEG = 0.6;
@@ -872,7 +874,8 @@ export function buildCellsForBounds(
     gridSizeDeg = FETCH_GRID_SIZE_DEG,
     maxCells = MAX_CELLS_PER_BATCH,
     maxRawCells = MAX_RAW_GRID_CELLS,
-    fallbackRadius = FALLBACK_GRID_RADIUS_CELLS
+    fallbackRadius = FALLBACK_GRID_RADIUS_CELLS,
+    shouldSkipCell = null
   } = {}
 ) {
   if (!bounds || !Number.isFinite(gridSizeDeg) || gridSizeDeg <= 0 || maxCells <= 0) return [];
@@ -922,6 +925,7 @@ export function buildCellsForBounds(
   }
 
   const cells = [];
+  const skipFn = typeof shouldSkipCell === 'function' ? shouldSkipCell : null;
   for (let lonIndex = lonStart; lonIndex <= lonEnd; lonIndex++) {
     for (let latIndex = latStart; latIndex <= latEnd; latIndex++) {
       const west = Math.max(-180, lonIndex * gridSizeDeg);
@@ -931,11 +935,111 @@ export function buildCellsForBounds(
       const midLon = (west + east) / 2;
       const midLat = (south + north) / 2;
       const dist = (midLon - effCenter[0]) ** 2 + (midLat - effCenter[1]) ** 2;
-      cells.push({ id: `${lonIndex}:${latIndex}`, bbox: [west, south, east, north], dist });
+      const cell = { id: `${lonIndex}:${latIndex}`, bbox: [west, south, east, north], dist };
+      if (skipFn && skipFn(cell)) continue;
+      cells.push(cell);
     }
   }
   cells.sort((a, b) => a.dist - b.dist);
   return cells.slice(0, maxCells);
+}
+
+export function shouldSkipCellEntry(
+  state,
+  cell,
+  {
+    force = false,
+    viewCenter = null,
+    now = Date.now(),
+    holdMs = SUBBOX_PARENT_HOLD_MS,
+    skipCompleted = true,
+    skipRequested = true
+  } = {}
+) {
+  if (!state || !cell) return true;
+  if (skipCompleted && state.completedCells.has(cell.id)) return true;
+  if (skipRequested && state.requestedCells.has(cell.id)) return true;
+  // Skip re-fetching the oversized parent cell automatically while its sub-box is pending or recently hit.
+  if (!cell.isSubBox && !force) {
+    const hasPendingSub = Boolean(
+      (state.activeToken && !state.activeToken.aborted && state.activeToken.parentId === cell.id) ||
+      state.queue.some((q) => q.isSubBox && q.parentId === cell.id)
+    );
+    if (hasPendingSub) return true;
+    if (state.completedSubBoxes) {
+      const hold = state.completedSubBoxes.get(cell.id);
+      if (hold && (now - hold.ts) < holdMs) {
+        const insideHold = !Array.isArray(viewCenter) || isCoordInBounds(viewCenter, normalizeBounds(hold.bbox));
+        if (insideHold) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function canScheduleFollowupBatch({
+  online = true,
+  zoom = 0,
+  minFetchZoom = MIN_FETCH_ZOOM,
+  backoffUntilMs = 0,
+  earliestMirrorRetryMs = 0,
+  now = Date.now(),
+  activeToken = null,
+  queueLength = 0,
+  hadError = false,
+  expectedGen = 0,
+  currentGen = 0,
+  followupCount = 0,
+  maxFollowupBatches = MAX_FOLLOWUP_BATCHES_PER_VIEW
+} = {}) {
+  if (!online) return false;
+  if (!Number.isFinite(zoom) || zoom < minFetchZoom) return false;
+  if (hadError) return false;
+  if (expectedGen !== currentGen) return false;
+  if (activeToken || queueLength > 0) return false;
+  if (now < backoffUntilMs || earliestMirrorRetryMs > 0) return false;
+  if (followupCount >= maxFollowupBatches) return false;
+  return true;
+}
+
+export function createFollowupBatchScheduler({
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+  delayMs = FOLLOWUP_BATCH_DELAY_MS,
+  maxBatches = MAX_FOLLOWUP_BATCHES_PER_VIEW
+} = {}) {
+  let timer = null;
+  let count = 0;
+
+  function cancel({ resetCount = false } = {}) {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+    if (resetCount) count = 0;
+  }
+
+  function schedule({ canContinue, expectedGen, getCurrentGen, onFire }) {
+    if (timer !== null) return false;
+    if (count >= maxBatches) return false;
+    if (typeof canContinue === 'function' && !canContinue()) return false;
+    timer = setTimer(() => {
+      timer = null;
+      if (count >= maxBatches) return;
+      if (typeof getCurrentGen === 'function' && expectedGen !== getCurrentGen()) return;
+      if (typeof canContinue === 'function' && !canContinue()) return;
+      count += 1;
+      onFire();
+    }, delayMs);
+    return true;
+  }
+
+  return {
+    cancel,
+    schedule,
+    getCount: () => count,
+    isPending: () => timer !== null
+  };
 }
 
 export function recordCompletedSubBox(state, parentId, bbox, now = Date.now()) {
@@ -1011,24 +1115,13 @@ export function enqueueCellEntries(
   let queued = 0;
   const ordered = prioritize ? [...cells].reverse() : cells;
   for (const cell of ordered) {
-    if (state.completedCells.has(cell.id) || state.requestedCells.has(cell.id)) continue;
-    // Skip re-fetching the oversized parent cell automatically while its sub-box is pending or recently hit.
-    if (!cell.isSubBox && !force) {
-      const hasPendingSub = Boolean(
-        (state.activeToken && !state.activeToken.aborted && state.activeToken.parentId === cell.id) ||
-        state.queue.some((q) => q.isSubBox && q.parentId === cell.id)
-      );
-      if (hasPendingSub) continue;
-      if (state.completedSubBoxes) {
-        const hold = state.completedSubBoxes.get(cell.id);
-        if (hold && (now - hold.ts) < holdMs) {
-          const insideHold = !Array.isArray(viewCenter) || isCoordInBounds(viewCenter, normalizeBounds(hold.bbox));
-          if (insideHold) continue;
-        } else if (hold) {
-          state.completedSubBoxes.delete(cell.id);
-        }
+    if (!cell.isSubBox && !force && state.completedSubBoxes) {
+      const hold = state.completedSubBoxes.get(cell.id);
+      if (hold && (now - hold.ts) >= holdMs) {
+        state.completedSubBoxes.delete(cell.id);
       }
     }
+    if (shouldSkipCellEntry(state, cell, { force, viewCenter, now, holdMs })) continue;
     state.requestedCells.add(cell.id);
     const payload = {
       id: cell.id,
@@ -1808,6 +1901,7 @@ function initApp() {
   let lastOverpassFailureKind = null;
   let overpassFailureState = null;
   let backoffRetryTimer = null;
+  const followupScheduler = createFollowupBatchScheduler();
   let LAST_ZOOM_HINT_TS = 0;
   const GEOCODE_CACHE = new Map();
 
@@ -1904,6 +1998,7 @@ function initApp() {
 
   window.addEventListener('online', () => {
     updateOnlineStatus();
+    followupScheduler.cancel({ resetCount: true });
     setStatus('Back online.', { clearAfterMs: 2200 });
     if (map && typeof map.getZoom === 'function' && map.getZoom() >= MIN_FETCH_ZOOM) {
       queueCellsForBounds(map.getBounds(), { prioritize: true });
@@ -1911,6 +2006,7 @@ function initApp() {
     processFetchQueue();
   });
   window.addEventListener('offline', () => {
+    followupScheduler.cancel();
     updateOnlineStatus();
   });
   updateOnlineStatus();
@@ -2233,6 +2329,7 @@ function initApp() {
       clearTimeout(moveendDebounceTimer);
       moveendDebounceTimer = null;
     }
+    followupScheduler.cancel({ resetCount: true });
     cancelPendingCells({ includeForced: true, abortActive: true });
     if (backoffRetryTimer) {
       clearTimeout(backoffRetryTimer);
@@ -2309,8 +2406,25 @@ function initApp() {
     }
   }
 
-  function cellsForBounds(bounds, centerLngLat = null) {
-    return buildCellsForBounds(bounds, centerLngLat);
+  function cellsForBounds(bounds, centerLngLat = null, options = {}) {
+    const {
+      force = false,
+      skipCompleted = true,
+      skipRequested = true,
+      viewCenter = centerLngLat,
+      maxCells = MAX_CELLS_PER_BATCH,
+      now = Date.now()
+    } = options;
+    const shouldSkipCell = (skipCompleted || skipRequested)
+      ? (cell) => shouldSkipCellEntry(queueState, cell, {
+          force,
+          viewCenter,
+          now,
+          skipCompleted,
+          skipRequested
+        })
+      : null;
+    return buildCellsForBounds(bounds, centerLngLat, { maxCells, shouldSkipCell });
   }
 
   function integrateFeatures(newFeatures, sourceLabel = 'Overpass', sourceCellId = null, { deferSave = false } = {}) {
@@ -2342,6 +2456,40 @@ function initApp() {
   function enqueueCells(cells, options = {}) {
     const queued = enqueueCellEntries(queueState, cells, options);
     if (queued) processFetchQueue();
+    return queued;
+  }
+
+  function canFollowupContinue() {
+    const now = Date.now();
+    return canScheduleFollowupBatch({
+      online: navigator.onLine !== false,
+      zoom: map.getZoom(),
+      minFetchZoom: MIN_FETCH_ZOOM,
+      backoffUntilMs: BACKOFF_UNTIL_MS,
+      earliestMirrorRetryMs: getEarliestOverpassRetryMs(overpassMirrorState, now),
+      now,
+      activeToken: queueState.activeToken,
+      queueLength: queueState.queue.length,
+      followupCount: followupScheduler.getCount(),
+      maxFollowupBatches: MAX_FOLLOWUP_BATCHES_PER_VIEW
+    });
+  }
+
+  function maybeScheduleFollowup(expectedGen) {
+    if (!canFollowupContinue()) return false;
+    const bounds = map.getBounds();
+    if (!bounds) return false;
+    const center = bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : null;
+    const nextCells = cellsForBounds(bounds, center, { force: false, viewCenter: center });
+    if (!nextCells.length) return false;
+    return followupScheduler.schedule({
+      canContinue: canFollowupContinue,
+      expectedGen,
+      getCurrentGen: () => queueState.generation,
+      onFire: () => {
+        queueCellsForBounds(map.getBounds(), { prioritize: true });
+      }
+    });
   }
 
   function replaceSearchCells(fetchBounds, center) {
@@ -2349,7 +2497,9 @@ function initApp() {
       clearTimeout(moveendDebounceTimer);
       moveendDebounceTimer = null;
     }
-    const targetCells = cellsForBounds(fetchBounds, center);
+    followupScheduler.cancel({ resetCount: true });
+    // Keep requested cells eligible here so repeating a search preserves the active fetch.
+    const targetCells = cellsForBounds(fetchBounds, center, { force: true, skipRequested: false });
     const keepCellIds = new Set(targetCells.map((c) => c.id));
     cancelPendingCells({ includeForced: true, abortActive: true, keepCellIds });
     enqueueCells(targetCells, { prioritize: true, force: true });
@@ -2365,10 +2515,12 @@ function initApp() {
 
   function retryViewportNow() {
     if (navigator.onLine === false) {
+      followupScheduler.cancel();
       setStatus('Offline: showing cached bins.', { clearAfterMs: 3200, force: true });
       return;
     }
     if (map.getZoom() < MIN_FETCH_ZOOM) {
+      followupScheduler.cancel({ resetCount: true });
       if (backoffRetryTimer) {
         clearTimeout(backoffRetryTimer);
         backoffRetryTimer = null;
@@ -2385,6 +2537,7 @@ function initApp() {
       now
     });
     if (!unlocked) {
+      followupScheduler.cancel();
       const remainingMs = Math.max(1000, getEarliestOverpassRetryMs(overpassMirrorState, now));
       BACKOFF_UNTIL_MS = now + remainingMs;
       const msg = formatOverpassBackoffMessage(lastOverpassFailureKind || 'unavailable', remainingMs);
@@ -2404,13 +2557,17 @@ function initApp() {
 
     const bounds = map.getBounds();
     const center = map.getCenter ? [map.getCenter().lng, map.getCenter().lat] : null;
-    const targetCells = cellsForBounds(bounds, center);
+    const uncoveredCells = cellsForBounds(bounds, center, { force: true, skipRequested: false });
+    const targetCells = uncoveredCells.length
+      ? uncoveredCells
+      : cellsForBounds(bounds, center, { skipCompleted: false, skipRequested: false });
     if (!targetCells.length) {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: true });
       return;
     }
     const subIdx = queueState.queue.findIndex((q) => q.isSubBox && q.parentId === targetCells[0].id);
     if (subIdx >= 0) {
+      followupScheduler.cancel({ resetCount: true });
       if (subIdx > 0) {
         const [subCell] = queueState.queue.splice(subIdx, 1);
         queueState.queue.unshift(subCell);
@@ -2418,9 +2575,12 @@ function initApp() {
       processFetchQueue();
       return;
     }
+    followupScheduler.cancel({ resetCount: true });
     cancelPendingCells({ includeForced: true, abortActive: true });
-    // Only clear the viewport-center cell completion so cached bins remain intact.
-    COMPLETED_CELLS.delete(targetCells[0].id);
+    // Clear completion only when every cell in view is already complete so cached bins stay intact.
+    if (!uncoveredCells.length) {
+      COMPLETED_CELLS.delete(targetCells[0].id);
+    }
     queueState.completedSubBoxes.delete(targetCells[0].id);
     enqueueCells(targetCells, { prioritize: true, force: true });
   }
@@ -2430,6 +2590,7 @@ function initApp() {
 
     const now = Date.now();
     if (now < BACKOFF_UNTIL_MS) {
+      followupScheduler.cancel();
       const remainingMs = BACKOFF_UNTIL_MS - now;
       const noBinsVisible = !hasVisibleBinsInViewport();
       if ((noBinsVisible && !String(STATUS.textContent || '').includes('Retrying in')) || !STATUS.textContent) {
@@ -2453,6 +2614,7 @@ function initApp() {
       const candidate = queueState.queue.shift();
       if (map.getZoom() < MIN_FETCH_ZOOM && !candidate.force) {
         queueState.requestedCells.delete(candidate.id);
+        followupScheduler.cancel({ resetCount: true });
         cancelPendingCells({ includeForced: false });
         continue;
       }
@@ -2467,6 +2629,9 @@ function initApp() {
       setStatus('Loading bins...', { force: true });
     }
     let stale = false;
+    let hadError = false;
+    let abortedIntentional = false;
+    let addedInCell = 0;
     let requeueCell = null;
     try {
       const features = await fetchOverpassBBox(cell.bbox, controller);
@@ -2478,8 +2643,8 @@ function initApp() {
       BACKOFF_UNTIL_MS = 0;
       lastOverpassFailureKind = null;
       overpassFailureState = null;
-      const added = integrateFeatures(features, 'Overpass', cell.id, { deferSave: true });
-      queueState.batchAdded += added;
+      addedInCell = integrateFeatures(features, 'Overpass', cell.id, { deferSave: true });
+      queueState.batchAdded += addedInCell;
       COMPLETED_CELLS.set(cell.id, Date.now());
       if (cell.isSubBox && cell.parentId) {
         recordCompletedSubBox(queueState, cell.parentId, cell.bbox);
@@ -2487,14 +2652,7 @@ function initApp() {
         queueState.completedSubBoxes.delete(cell.id);
       }
       saveCache();
-      if (!added) {
-        if (!queueState.queue.length && queueState.batchAdded === 0 && (Date.now() - queueState.lastAddedTs > 5000)) {
-          setStatus('No new bins found in this area.', { clearAfterMs: 2200, force: true });
-        } else if (!queueState.queue.length && STATUS.textContent === 'Loading bins...') {
-          setStatus('', { clearAfterMs: 0, force: true });
-        }
-      }
-      if (LAST_USER_LOCATION && added > 0) {
+      if (LAST_USER_LOCATION && addedInCell > 0) {
         const [w, s, e, n] = cell.bbox;
         if (LAST_USER_LOCATION.lng >= w && LAST_USER_LOCATION.lng <= e &&
             LAST_USER_LOCATION.lat >= s && LAST_USER_LOCATION.lat <= n) {
@@ -2507,11 +2665,17 @@ function initApp() {
         return;
       }
       if (err?.name === 'AbortError' && !err.timedOut) {
-        // Intentional cancellation on new search or far pan; proceed with queued cells.
+        // Intentional cancellation on new search or far pan; skip scheduling follow-up.
+        abortedIntentional = true;
+        followupScheduler.cancel();
       } else if (err?.offline || navigator.onLine === false) {
+        hadError = true;
+        followupScheduler.cancel();
         setStatus('Offline: showing cached bins.', { clearAfterMs: 3200, force: true });
         return;
       } else {
+        hadError = true;
+        followupScheduler.cancel();
         if (shouldLogCellFetchError(err)) {
           console.warn('Cell fetch failed', err);
         }
@@ -2568,14 +2732,26 @@ function initApp() {
     if (queueState.queue.length) {
       processFetchQueue();
     } else if (!queueState.activeToken) {
-      queueState.batchAdded = 0;
+      const scheduledFollowup = !hadError && !abortedIntentional && maybeScheduleFollowup(token.gen);
+      if (!scheduledFollowup) {
+        const hadBatchBins = queueState.batchAdded > 0;
+        queueState.batchAdded = 0;
+        if (!hadError && !abortedIntentional && !addedInCell) {
+          if (!hadBatchBins && (Date.now() - queueState.lastAddedTs > 5000)) {
+            setStatus('No new bins found in this area.', { clearAfterMs: 2200, force: true });
+          } else if (STATUS.textContent === 'Loading bins...') {
+            setStatus('', { clearAfterMs: 0, force: true });
+          }
+        }
+      }
     }
   }
 
   function queueCellsForBounds(bounds, options = {}) {
-    if (!bounds) return;
+    if (!bounds) return 0;
     const force = Boolean(options.force);
     if (!force && map.getZoom() < MIN_FETCH_ZOOM) {
+      followupScheduler.cancel({ resetCount: true });
       cancelPendingCells({ includeForced: false, abortActive: true });
       const hadFailure = Boolean(overpassFailureState);
       if (hadFailure) {
@@ -2585,10 +2761,10 @@ function initApp() {
         setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3000, force: hadFailure });
         LAST_ZOOM_HINT_TS = Date.now();
       }
-      return;
+      return 0;
     }
     const center = options.center || (bounds.getCenter ? [bounds.getCenter().lng, bounds.getCenter().lat] : null);
-    enqueueCells(cellsForBounds(bounds, center), { ...options, viewCenter: center });
+    return enqueueCells(cellsForBounds(bounds, center, { force, viewCenter: center }), { ...options, viewCenter: center });
   }
 
   function compactBoundsAround([lon, lat], radiusDeg = SEARCH_CELL_RADIUS_DEG) {
@@ -3966,6 +4142,7 @@ function initApp() {
       setStatus(`Zoom in (level ${MIN_FETCH_ZOOM}+) or search a city to load bins.`, { clearAfterMs: 3600 });
     }
     map.on('moveend', () => {
+      followupScheduler.cancel({ resetCount: true });
       updateFilterCounts();
       if (NEAREST_PANEL && !NEAREST_PANEL.hidden) {
         renderNearestPanel();

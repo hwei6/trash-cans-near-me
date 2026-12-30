@@ -33,6 +33,9 @@ import {
   extractTrailingStateCode,
   createQueueState,
   buildCellsForBounds,
+  shouldSkipCellEntry,
+  canScheduleFollowupBatch,
+  createFollowupBatchScheduler,
   recordCompletedSubBox,
   cancelQueuedCells,
   enqueueCellEntries,
@@ -692,6 +695,173 @@ test('buildCellsForBounds stays bounded on world-scale boxes and handles edge in
 
   assert.deepEqual(buildCellsForBounds(null), []);
   assert.deepEqual(buildCellsForBounds([NaN, 0, 1, 1]), []);
+});
+
+test('buildCellsForBounds excludes completed, requested, and sub-box-held cells before slicing', () => {
+  const bostonWide = [-71.22, 42.27, -70.90, 42.45]; // 9 x 6 = 54 cells at 0.04°
+  const center = [-71.06, 42.36];
+  const all54 = buildCellsForBounds(bostonWide, center, { maxCells: 100 });
+  assert.equal(all54.length, 54);
+
+  const state = createQueueState();
+  const skip = (cell) => shouldSkipCellEntry(state, cell, { force: false, viewCenter: center, now: 1000 });
+
+  const batch1 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch1.map((c) => c.id), all54.slice(0, 4).map((c) => c.id));
+
+  // Mark batch 1 completed; batch 2 must advance to cells 5-8 rather than repeating 1-4.
+  for (const cell of batch1) state.completedCells.set(cell.id, 1000);
+  const batch2 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch2.map((c) => c.id), all54.slice(4, 8).map((c) => c.id));
+
+  // Mark batch 2 requested; batch 3 must advance to cells 9-12.
+  for (const cell of batch2) state.requestedCells.add(cell.id);
+  const batch3 = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skip });
+  assert.deepEqual(batch3.map((c) => c.id), all54.slice(8, 12).map((c) => c.id));
+
+  // Sub-box-held parent is skipped before slicing on auto-fetch, but eligible when forced.
+  const heldCell = batch3[0];
+  const [hw, hs, he, hn] = heldCell.bbox;
+  const heldCenter = [(hw + he) / 2, (hs + hn) / 2];
+  recordCompletedSubBox(state, heldCell.id, heldCell.bbox, 1000);
+  const skipAutoHeld = (cell) => shouldSkipCellEntry(state, cell, { force: false, viewCenter: heldCenter, now: 2000 });
+  const skipForcedHeld = (cell) => shouldSkipCellEntry(state, cell, { force: true, viewCenter: heldCenter, now: 2000 });
+  const autoWithoutHeld = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skipAutoHeld });
+  assert.equal(autoWithoutHeld.some((c) => c.id === heldCell.id), false);
+  assert.deepEqual(autoWithoutHeld.map((c) => c.id), all54.slice(9, 13).map((c) => c.id));
+  const forcedWithHeld = buildCellsForBounds(bostonWide, center, { shouldSkipCell: skipForcedHeld });
+  assert.equal(forcedWithHeld[0].id, heldCell.id);
+
+  // World-scale bounds with filtering remain capped to the 5x5 center window (25 cells total).
+  const worldDone = new Set();
+  let totalWorldPicked = 0;
+  for (let i = 0; i < 10; i++) {
+    const next = buildCellsForBounds([-180, -85, 180, 85], center, {
+      shouldSkipCell: (c) => worldDone.has(c.id)
+    });
+    if (!next.length) break;
+    next.forEach((c) => worldDone.add(c.id));
+    totalWorldPicked += next.length;
+  }
+  assert.equal(totalWorldPicked, 25);
+});
+
+test('follow-up batch scheduler paces healthy views and stops on error, cooldown, zoom-out, or generation bump', () => {
+  const base = {
+    online: true,
+    zoom: 13,
+    minFetchZoom: 12,
+    backoffUntilMs: 0,
+    earliestMirrorRetryMs: 0,
+    now: 5000,
+    activeToken: null,
+    queueLength: 0,
+    hadError: false,
+    expectedGen: 1,
+    currentGen: 1,
+    followupCount: 0,
+    maxFollowupBatches: 3
+  };
+  assert.equal(canScheduleFollowupBatch(base), true);
+  assert.equal(canScheduleFollowupBatch({ ...base, online: false }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, zoom: 11.9 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, backoffUntilMs: 5001 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, earliestMirrorRetryMs: 250 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, activeToken: { id: 'a' } }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, queueLength: 1 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, hadError: true }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, expectedGen: 1, currentGen: 2 }), false);
+  assert.equal(canScheduleFollowupBatch({ ...base, followupCount: 3 }), false);
+
+  let nextId = 1;
+  const timers = new Map();
+  const scheduler = createFollowupBatchScheduler({
+    delayMs: 600,
+    maxBatches: 3,
+    setTimer: (fn) => {
+      const id = nextId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    }
+  });
+  const fireAll = () => {
+    const callbacks = [...timers.values()];
+    timers.clear();
+    callbacks.forEach((fn) => fn());
+  };
+
+  let currentGen = 1;
+  let healthy = true;
+  let fired = 0;
+
+  // Schedules up to maxBatches (3), deduplicating concurrent schedule calls.
+  for (let i = 0; i < 3; i++) {
+    assert.equal(scheduler.schedule({
+      canContinue: () => healthy,
+      expectedGen: currentGen,
+      getCurrentGen: () => currentGen,
+      onFire: () => { fired += 1; }
+    }), true);
+    assert.equal(scheduler.schedule({
+      canContinue: () => healthy,
+      expectedGen: currentGen,
+      getCurrentGen: () => currentGen,
+      onFire: () => { fired += 1; }
+    }), false);
+    assert.equal(scheduler.isPending(), true);
+    fireAll();
+    assert.equal(scheduler.isPending(), false);
+  }
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 3);
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), false);
+
+  // Resetting for a new view or Retry re-enables scheduling; mid-delay error prevents firing.
+  scheduler.cancel({ resetCount: true });
+  assert.equal(scheduler.getCount(), 0);
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  healthy = false;
+  fireAll();
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 0);
+
+  // Mid-delay generation bump prevents firing.
+  healthy = true;
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  currentGen += 1;
+  fireAll();
+  assert.equal(fired, 3);
+  assert.equal(scheduler.getCount(), 0);
+
+  // Explicit cancel clears pending timer immediately.
+  assert.equal(scheduler.schedule({
+    canContinue: () => healthy,
+    expectedGen: currentGen,
+    getCurrentGen: () => currentGen,
+    onFire: () => { fired += 1; }
+  }), true);
+  assert.equal(timers.size, 1);
+  scheduler.cancel();
+  assert.equal(timers.size, 0);
+  assert.equal(scheduler.isPending(), false);
 });
 
 test('fetchOverpassWithFailover rotates on 429/network/timeout and suppresses expected exhaustions', async () => {
