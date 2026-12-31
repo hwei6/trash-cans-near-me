@@ -1,5 +1,19 @@
 {
   "version": 1,
-  "updatedAt": null,
-  "regions": []
+  "updatedAt": "2026-12-31T02:54:09.916Z",
+  "regions": [
+    {
+      "id": "boston",
+      "name": "Greater Boston",
+      "bbox": [
+        -71.27,
+        42.21,
+        -70.95,
+        42.44
+      ],
+      "file": "boston.json",
+      "count": 2901,
+      "generatedAt": "2026-12-31T02:54:09.912Z"
+    }
+  ]
 }
