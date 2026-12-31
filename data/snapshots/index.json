@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-31T02:54:09.916Z",
+  "updatedAt": "2026-12-31T03:12:25.362Z",
   "regions": [
     {
       "id": "boston",
@@ -14,6 +14,253 @@
       "file": "boston.json",
       "count": 2901,
       "generatedAt": "2026-12-31T02:54:09.912Z"
+    },
+    {
+      "id": "nyc",
+      "name": "New York City",
+      "bbox": [
+        -74.26,
+        40.49,
+        -73.7,
+        40.92
+      ],
+      "file": "nyc.json",
+      "count": 6721,
+      "generatedAt": "2026-12-31T03:02:46.007Z"
+    },
+    {
+      "id": "los-angeles",
+      "name": "Los Angeles",
+      "bbox": [
+        -118.53,
+        33.96,
+        -118.08,
+        34.19
+      ],
+      "file": "los-angeles.json",
+      "count": 1330,
+      "generatedAt": "2026-12-31T03:03:11.708Z"
+    },
+    {
+      "id": "san-francisco",
+      "name": "San Francisco Bay (Core)",
+      "bbox": [
+        -122.52,
+        37.7,
+        -122.17,
+        37.91
+      ],
+      "file": "san-francisco.json",
+      "count": 2094,
+      "generatedAt": "2026-12-31T03:03:27.447Z"
+    },
+    {
+      "id": "silicon-valley",
+      "name": "Silicon Valley",
+      "bbox": [
+        -122.25,
+        37.24,
+        -121.78,
+        37.5
+      ],
+      "file": "silicon-valley.json",
+      "count": 2224,
+      "generatedAt": "2026-12-31T03:04:17.375Z"
+    },
+    {
+      "id": "orlando",
+      "name": "Orlando",
+      "bbox": [
+        -81.62,
+        28.3,
+        -81.24,
+        28.64
+      ],
+      "file": "orlando.json",
+      "count": 479,
+      "generatedAt": "2026-12-31T03:05:05.341Z"
+    },
+    {
+      "id": "chicago",
+      "name": "Chicago",
+      "bbox": [
+        -87.85,
+        41.68,
+        -87.52,
+        42.05
+      ],
+      "file": "chicago.json",
+      "count": 952,
+      "generatedAt": "2026-12-31T03:05:49.272Z"
+    },
+    {
+      "id": "madison",
+      "name": "Madison",
+      "bbox": [
+        -89.57,
+        42.99,
+        -89.25,
+        43.17
+      ],
+      "file": "madison.json",
+      "count": 317,
+      "generatedAt": "2026-12-31T03:06:10.647Z"
+    },
+    {
+      "id": "austin",
+      "name": "Austin",
+      "bbox": [
+        -97.9,
+        30.16,
+        -97.6,
+        30.43
+      ],
+      "file": "austin.json",
+      "count": 1196,
+      "generatedAt": "2026-12-31T03:07:09.137Z"
+    },
+    {
+      "id": "washington-dc",
+      "name": "Washington, DC",
+      "bbox": [
+        -77.15,
+        38.79,
+        -76.9,
+        39
+      ],
+      "file": "washington-dc.json",
+      "count": 1608,
+      "generatedAt": "2026-12-31T03:07:27.801Z"
+    },
+    {
+      "id": "seattle",
+      "name": "Seattle",
+      "bbox": [
+        -122.44,
+        47.49,
+        -122.23,
+        47.74
+      ],
+      "file": "seattle.json",
+      "count": 2324,
+      "generatedAt": "2026-12-31T03:07:50.958Z"
+    },
+    {
+      "id": "philadelphia",
+      "name": "Philadelphia",
+      "bbox": [
+        -75.28,
+        39.87,
+        -74.96,
+        40.14
+      ],
+      "file": "philadelphia.json",
+      "count": 879,
+      "generatedAt": "2026-12-31T03:08:35.417Z"
+    },
+    {
+      "id": "miami",
+      "name": "Miami",
+      "bbox": [
+        -80.32,
+        25.68,
+        -80.11,
+        25.92
+      ],
+      "file": "miami.json",
+      "count": 411,
+      "generatedAt": "2026-12-31T03:08:49.737Z"
+    },
+    {
+      "id": "san-diego",
+      "name": "San Diego",
+      "bbox": [
+        -117.29,
+        32.65,
+        -117.04,
+        32.89
+      ],
+      "file": "san-diego.json",
+      "count": 778,
+      "generatedAt": "2026-12-31T03:09:03.843Z"
+    },
+    {
+      "id": "denver",
+      "name": "Denver",
+      "bbox": [
+        -105.11,
+        39.61,
+        -104.83,
+        39.82
+      ],
+      "file": "denver.json",
+      "count": 835,
+      "generatedAt": "2026-12-31T03:09:43.241Z"
+    },
+    {
+      "id": "atlanta",
+      "name": "Atlanta",
+      "bbox": [
+        -84.55,
+        33.65,
+        -84.28,
+        33.89
+      ],
+      "file": "atlanta.json",
+      "count": 341,
+      "generatedAt": "2026-12-31T03:10:23.485Z"
+    },
+    {
+      "id": "portland",
+      "name": "Portland",
+      "bbox": [
+        -122.84,
+        45.43,
+        -122.47,
+        45.62
+      ],
+      "file": "portland.json",
+      "count": 1410,
+      "generatedAt": "2026-12-31T03:11:11.864Z"
+    },
+    {
+      "id": "las-vegas",
+      "name": "Las Vegas",
+      "bbox": [
+        -115.32,
+        36.02,
+        -115.04,
+        36.26
+      ],
+      "file": "las-vegas.json",
+      "count": 861,
+      "generatedAt": "2026-12-31T03:11:47.196Z"
+    },
+    {
+      "id": "new-orleans",
+      "name": "New Orleans",
+      "bbox": [
+        -90.15,
+        29.9,
+        -89.93,
+        30.05
+      ],
+      "file": "new-orleans.json",
+      "count": 114,
+      "generatedAt": "2026-12-31T03:12:17.097Z"
+    },
+    {
+      "id": "honolulu",
+      "name": "Honolulu",
+      "bbox": [
+        -157.96,
+        21.25,
+        -157.7,
+        21.37
+      ],
+      "file": "honolulu.json",
+      "count": 122,
+      "generatedAt": "2026-12-31T03:12:25.361Z"
     }
   ]
 }
